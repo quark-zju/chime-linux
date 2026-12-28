@@ -2239,6 +2239,9 @@ fn apply_closure_bonus<B: BeamLmBackend>(
 }
 
 #[cfg(test)]
+mod backend_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
