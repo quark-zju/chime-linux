@@ -1,0 +1,6 @@
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="io.github.quarkzju.chime.SettingsActivity"
+    android:supportsSwitchingToNextInputMethod="true">
+    <subtype android:imeSubtypeLocale="zh_CN" android:imeSubtypeMode="keyboard"
+        android:languageTag="zh-CN" android:isAsciiCapable="true" />
+</input-method>
