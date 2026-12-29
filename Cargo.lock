@@ -139,6 +139,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "chime-android"
+version = "0.46.0"
+dependencies = [
+ "anyhow",
+ "chime-core",
+ "chime-cpu",
+ "chime-lexicon",
+ "chime-neural",
+ "chime-phonetics",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "chime-cli"
 version = "0.46.0"
 dependencies = [
@@ -170,6 +185,21 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "chime-cpu"
+version = "0.46.0"
+dependencies = [
+ "anyhow",
+ "chime-core",
+ "chime-neural",
+ "chime-phonetics",
+ "half",
+ "hashlink",
+ "safetensors",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
