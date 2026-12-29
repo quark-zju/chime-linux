@@ -1,3 +1,12 @@
+# Chime Linux
+
+这是我为日常键盘输入移植的 [Chime](https://github.com/tyrchen/chime) Linux 版，通过 Fcitx5 提供离线拼音和双拼输入。另有 [Android 版](android/README.md)。
+
+[构建与安装](linux/README.md) · [English](README.en.md) · [许可](LICENSE)
+
+<details>
+<summary>展开上游 Chime README（macOS）</summary>
+
 # Chime 拼音
 
 <p>
@@ -351,3 +360,5 @@ make paper-arxiv
 ## 开源许可（License）
 
 本项目采用 `MIT + NO CLAUDE`（`MITNC-1.0`）许可（见 [LICENSE](LICENSE)）。第三方开源词库署名详见 [NOTICE](NOTICE)。
+
+</details>
