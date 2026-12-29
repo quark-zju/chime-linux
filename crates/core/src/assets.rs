@@ -274,18 +274,36 @@ impl ChimeEngine {
     #[allow(clippy::needless_pass_by_value)]
     pub fn update_config(&mut self, config: ChimeConfig) -> Result<(), EngineError> {
         let config = config.normalized();
+        if let Some(dir) = &self.app_support_dir {
+            config.save(&dir.join("config.toml"))?;
+        }
+        self.apply_config(config);
+        Ok(())
+    }
+
+    /// Applies persisted configuration without reloading dictionaries or models.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the persisted configuration cannot be read or parsed.
+    #[cfg(feature = "neural-cpu")]
+    pub fn reload_config(&mut self) -> Result<(), EngineError> {
+        if let Some(dir) = &self.app_support_dir {
+            let config = ChimeConfig::load_or_init(&dir.join("config.toml"))?;
+            self.apply_config(config);
+        }
+        Ok(())
+    }
+
+    fn apply_config(&mut self, config: ChimeConfig) {
         let tier2_changed = self.config.tier2_enabled != config.tier2_enabled
             || self.config.tier2_model_dir != config.tier2_model_dir
             || (self.config.tier2_margin_threshold - config.tier2_margin_threshold).abs() > 1e-4
             || (self.config.tier2_alpha - config.tier2_alpha).abs() > 1e-4;
-        if let Some(dir) = &self.app_support_dir {
-            config.save(&dir.join("config.toml"))?;
-        }
         self.config = config;
         if tier2_changed {
             self.sync_tier2_worker();
         }
-        Ok(())
     }
 
     /// Borrows the current [`ChimeConfig`].

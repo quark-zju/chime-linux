@@ -1,16 +1,19 @@
 //! Route A neural constrained beam dispatch, Bayesian fusion merge, and Stage-2 budget reranking
 //! extracted from `crates/core/src/lib.rs` (`clade:RFC-64` M5.4).
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
+#[cfg(feature = "neural-mlx")]
+use std::time::{Duration, Instant};
 
 use chime_decoder::{Candidate, MatchKind};
-use chime_neural::{AsyncRerankHandle, RerankJob, RouteADecodeRequest, ScoringMode};
+#[cfg(feature = "neural-mlx")]
+use chime_neural::{AsyncRerankHandle, RerankJob};
+use chime_neural::{RouteADecodeRequest, ScoringMode};
 use chime_phonetics::{ShuangpinScheme, shuangpin::shuangpin_initial_mask};
 
-use crate::{ChimeEngine, RouteADispatch, TimingBudgetConfig, has_incomplete_syllable_tail};
+use crate::{ChimeEngine, has_incomplete_syllable_tail};
+#[cfg(feature = "neural-mlx")]
+use crate::{RouteADispatch, TimingBudgetConfig};
 
 /// Interleaves multi-syllable partial prefix words, the top 6 everyday single chars of syllable #1,
 /// remaining full-span `overflow` alternatives (`#2..#12`), and the rare Unihan single-character
@@ -45,25 +48,31 @@ fn interleave_partial_and_overflow(
     lead_full
 }
 
-impl ChimeEngine {
+enum Skip {
+    Ineligible,
+    MidSyllable,
+}
+struct Plan {
+    request: RouteADecodeRequest,
+    incomplete: bool,
     #[cfg(feature = "neural-mlx")]
+    partial: bool,
+}
+
+impl ChimeEngine {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub(crate) fn dispatch_route_a(
+    fn plan_route_a(
         &self,
-        worker: &AsyncRerankHandle,
-        session_id: u64,
-        generation_id: u64,
         app_bundle_id: &str,
         effective_left: &str,
         has_right_ctx: bool,
         raw_clone: &str,
         now_epoch_secs: u64,
-        burst_coalesce_ms: u64,
-        need_cache_checkpoint: bool,
         stage1_cands: &[Candidate],
-    ) -> RouteADispatch {
-        if !worker.has_constrained_decoder() || raw_clone.is_empty() {
-            return RouteADispatch::NotEligible;
+        large_model: bool,
+    ) -> Result<Plan, Skip> {
+        if raw_clone.is_empty() {
+            return Err(Skip::Ineligible);
         }
         if (self.config.uppercase_triggers_english
             && raw_clone.bytes().any(|b| b.is_ascii_uppercase()))
@@ -71,7 +80,7 @@ impl ChimeEngine {
                 .bytes()
                 .any(|b| b.is_ascii_digit() || matches!(b, b'.' | b'/' | b'_' | b'-'))
         {
-            return RouteADispatch::NotEligible;
+            return Err(Skip::Ineligible);
         }
 
         let lower_raw = raw_clone.to_ascii_lowercase();
@@ -84,8 +93,7 @@ impl ChimeEngine {
         // A lone consonant letter (`w`, `n`, `j`, `s`, ...) cannot form a valid Chinese syllable;
         // Stage-1 serves instant 1-letter candidates in <0.3ms with zero MLX CPU/GPU work.
         if raw_clone.len() == 1 && !is_single_syl {
-            worker.cancel_in_flight_route_a();
-            return RouteADispatch::SkipMidSyllable;
+            return Err(Skip::MidSyllable);
         }
 
         let mut extra_stage1_candidates: Vec<(String, f32, bool)> = Vec::new();
@@ -146,8 +154,7 @@ impl ChimeEngine {
                     && matches!(&lower_raw[lower_raw.len() - 2..], "zh" | "ch" | "sh")
                     && chime_phonetics::can_segment_exact(&lower_raw[..lower_raw.len() - 2])));
         if prev_is_canonical {
-            worker.cancel_in_flight_route_a();
-            return RouteADispatch::SkipMidSyllable;
+            return Err(Skip::MidSyllable);
         }
 
         // Incomplete multi-letter syllable prefix (`zho`, `zhon`, `jintia`, `xua`, `qion`, `nia`)
@@ -166,6 +173,80 @@ impl ChimeEngine {
             && !is_pure_consonant_skel
             && has_incomplete_syllable_tail(&lower_raw);
 
+        let req = RouteADecodeRequest {
+            app_bundle_id: app_bundle_id.to_string(),
+            left_context: effective_left.to_string(),
+            raw_input: raw_clone.to_string(),
+            scheme: self.config.scheme,
+            fuzzy: self.config.fuzzy,
+            pangu_spacing: self.config.pangu_spacing,
+            scoring_mode: if is_single_syl_ctx || has_right_ctx {
+                ScoringMode::OpenContextual
+            } else {
+                ScoringMode::ClosedSentence
+            },
+            beam_width: if large_model || raw_clone.len() > 32 {
+                4
+            } else {
+                6
+            },
+            extra_stage1_candidates,
+            session_entities: self.entity_bus.active_recent_entities(),
+            dynamic_entities: self.active_dynamic_entities(
+                &lower_raw,
+                app_bundle_id,
+                now_epoch_secs,
+            ),
+        };
+        Ok(Plan {
+            request: req,
+            incomplete: is_incomplete_tail,
+            #[cfg(feature = "neural-mlx")]
+            partial: is_mid_syllable_partial,
+        })
+    }
+}
+
+impl ChimeEngine {
+    #[cfg(feature = "neural-mlx")]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn dispatch_route_a(
+        &self,
+        worker: &AsyncRerankHandle,
+        session_id: u64,
+        generation_id: u64,
+        app_bundle_id: &str,
+        effective_left: &str,
+        has_right_ctx: bool,
+        raw_clone: &str,
+        now_epoch_secs: u64,
+        burst_coalesce_ms: u64,
+        need_cache_checkpoint: bool,
+        stage1_cands: &[Candidate],
+    ) -> RouteADispatch {
+        if !worker.has_constrained_decoder() {
+            return RouteADispatch::NotEligible;
+        }
+        let Plan {
+            request: req,
+            incomplete: is_incomplete_tail,
+            partial: is_mid_syllable_partial,
+        } = match self.plan_route_a(
+            app_bundle_id,
+            effective_left,
+            has_right_ctx,
+            raw_clone,
+            now_epoch_secs,
+            stage1_cands,
+            worker.config().num_hidden_layers >= 20,
+        ) {
+            Ok(plan) => plan,
+            Err(Skip::Ineligible) => return RouteADispatch::NotEligible,
+            Err(Skip::MidSyllable) => {
+                worker.cancel_in_flight_route_a();
+                return RouteADispatch::SkipMidSyllable;
+            }
+        };
         // Never block the main thread waiting on an already-busy Metal GPU worker or during
         // continuous typing; adapt the coalesce window to the user's measured typing cadence
         // (`1.30 * ema_key_gap_ms`, clamped to `95..=215 ms`) so both fast (~105 ms/key) and
@@ -193,31 +274,6 @@ impl ChimeEngine {
             (Duration::from_millis(10), Duration::ZERO)
         };
 
-        let req = RouteADecodeRequest {
-            app_bundle_id: app_bundle_id.to_string(),
-            left_context: effective_left.to_string(),
-            raw_input: raw_clone.to_string(),
-            scheme: self.config.scheme,
-            fuzzy: self.config.fuzzy,
-            pangu_spacing: self.config.pangu_spacing,
-            scoring_mode: if is_single_syl_ctx || has_right_ctx {
-                ScoringMode::OpenContextual
-            } else {
-                ScoringMode::ClosedSentence
-            },
-            beam_width: if worker.config().num_hidden_layers >= 20 || raw_clone.len() > 32 {
-                4
-            } else {
-                6
-            },
-            extra_stage1_candidates,
-            session_entities: self.entity_bus.active_recent_entities(),
-            dynamic_entities: self.active_dynamic_entities(
-                &lower_raw,
-                app_bundle_id,
-                now_epoch_secs,
-            ),
-        };
         let Some(ncands) = worker.decode_route_a_timed_or_async_with_coalesce(
             session_id,
             generation_id,
@@ -240,7 +296,6 @@ impl ChimeEngine {
         ))
     }
 
-    #[cfg(feature = "neural-mlx")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn is_single_syllable_query(&self, lower_raw: &str) -> bool {
         if lower_raw.contains('\'') {
@@ -259,7 +314,6 @@ impl ChimeEngine {
         }
     }
 
-    #[cfg(feature = "neural-mlx")]
     #[allow(clippy::too_many_lines)]
     pub(crate) fn merge_route_a_candidates(
         &self,
@@ -1125,3 +1179,171 @@ impl ChimeEngine {
         reassemble(all_full, middle_partial, raw_fallback)
     }
 }
+
+#[cfg(feature = "neural-cpu")]
+mod external {
+    use chime_neural::{
+        BeamSearchConfig, ChannelConfig, NeuralBeamCandidate, RouteADecodeRequest, RouteAResult,
+    };
+    use serde::{Deserialize, Serialize};
+
+    use crate::{ChimeEngine, EngineResponse, GenerationId, SessionId};
+
+    /// A snapshot of one eligible composition. No model runs on the caller thread.
+    #[derive(Debug, Serialize)]
+    pub struct CpuRequest {
+        session_id: u64,
+        generation_id: u64,
+        #[serde(flatten)]
+        decode: RouteADecodeRequest,
+        beam: BeamSearchConfig,
+        channel: ChannelConfig,
+        incomplete: bool,
+    }
+
+    /// Worker result echoed against the originating session, generation and raw keys.
+    #[derive(Debug, Deserialize)]
+    pub struct CpuReply {
+        session_id: u64,
+        generation_id: u64,
+        keys: String,
+        candidates: Vec<NeuralBeamCandidate>,
+        elapsed_ms: u64,
+    }
+
+    impl CpuRequest {
+        /// Whether to coalesce this incomplete tail before starting inference.
+        #[must_use]
+        pub fn incomplete(&self) -> bool {
+            self.incomplete
+        }
+
+        /// Run the same search as the external CPU worker without serialization.
+        pub fn run(
+            self,
+            backend: impl chime_neural::beam_decoder::BeamLmBackend,
+            vocab: &chime_neural::CompactVocab,
+            index: &chime_neural::TokenPinyinIndex,
+            cancel: chime_neural::BeamCancelToken<'_>,
+        ) -> Option<CpuReply> {
+            let started = std::time::Instant::now();
+            let candidates = chime_neural::cpu::decode(
+                backend,
+                vocab,
+                index,
+                &self.decode,
+                self.beam,
+                self.channel,
+                cancel,
+            );
+            if cancel.is_cancelled() {
+                return None;
+            }
+            Some(CpuReply {
+                session_id: self.session_id,
+                generation_id: self.generation_id,
+                keys: self.decode.raw_input,
+                candidates,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).ok()?,
+            })
+        }
+    }
+
+    impl ChimeEngine {
+        /// Return a CPU search request only while automatic ranking is allowed.
+        pub fn cpu_request(&mut self, session_id: u64, now: u64) -> Option<CpuRequest> {
+            let idx = self
+                .sessions
+                .iter()
+                .position(|s| s.id == SessionId(session_id))?;
+            let session = &self.sessions[idx];
+            let comp = &session.composing;
+            if self.inline_english_mode
+                || comp.user_touched_candidates
+                || comp.grid_expanded
+                || comp.selected_global_idx != 0
+                || !comp.partial_prefix.is_empty()
+                || comp.all_candidates.is_empty()
+            {
+                return None;
+            }
+            let plan = self
+                .plan_route_a(
+                    &session.app_bundle_id,
+                    &self.effective_left_context(idx),
+                    !session.context.right().trim().is_empty(),
+                    comp.keys.as_str(),
+                    now,
+                    &comp.all_candidates,
+                    false,
+                )
+                .ok()?;
+            let generation = comp.generation;
+            self.sessions[idx]
+                .composing
+                .async_rerank
+                .pending_route_a_gen = Some(generation);
+            Some(CpuRequest {
+                session_id,
+                generation_id: generation.raw(),
+                decode: plan.request,
+                beam: self.tuning.beam,
+                channel: self.tuning.channel,
+                incomplete: plan.incomplete,
+            })
+        }
+
+        /// Validate an asynchronous result and apply the normal Route A fusion and display locks.
+        pub fn cpu_apply(
+            &mut self,
+            session_id: u64,
+            reply: CpuReply,
+            now: u64,
+        ) -> Option<EngineResponse> {
+            let sid = SessionId(session_id);
+            let pos = self.sessions.iter().position(|s| s.id == sid)?;
+            let comp = &self.sessions[pos].composing;
+            if self.inline_english_mode
+                || reply.session_id != session_id
+                || comp.generation != GenerationId(reply.generation_id)
+                || comp.async_rerank.pending_route_a_gen != Some(comp.generation)
+                || reply.keys != comp.keys.as_str()
+                || reply.keys.is_empty()
+                || reply.candidates.iter().any(|c| {
+                    c.text.is_empty()
+                        || c.text.contains('\0')
+                        || c.consumed_bytes != reply.keys.len()
+                        || !c.score.is_finite()
+                        || !c.lm_log_prob.is_finite()
+                        || !c.channel_cost.is_finite()
+                })
+            {
+                return None;
+            }
+            let size = self.effective_page_size(pos);
+            let start = comp.selected_global_idx / size * size;
+            let page = comp
+                .all_candidates
+                .iter()
+                .skip(start)
+                .take(size)
+                .cloned()
+                .collect();
+            let previous = (comp.generation, start, page);
+            let result = RouteAResult {
+                session_id,
+                generation_id: reply.generation_id,
+                candidates: reply.candidates,
+                elapsed_ms: reply.elapsed_ms,
+                is_tier2: false,
+            };
+            self.apply_route_a_result(result, sid, self.config.anti_jitter_ms, now)
+                .then(|| {
+                    self.sessions[pos].composing.async_rerank.previous_page = Some(previous);
+                    self.build_snapshot(pos, true, String::new())
+                })
+        }
+    }
+}
+#[cfg(feature = "neural-cpu")]
+pub use external::{CpuReply, CpuRequest};

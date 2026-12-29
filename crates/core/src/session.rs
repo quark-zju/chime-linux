@@ -4,7 +4,7 @@
 //! `InlineEnglishState`, `GhostState`, `VoiceFeedbackState`, `RollingContext`) guarantees that
 //! every reset, edit, commit, or teardown closes its entire state boundary in one call.
 
-#[cfg(feature = "neural-mlx")]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 use std::time::Instant;
 
 use chime_decoder::{Candidate, IncrementalDecodeCache};
@@ -32,23 +32,29 @@ pub(crate) struct LastAutoCommit {
 }
 
 /// Asynchronous neural reranking cadence and in-flight generation tracking.
-#[cfg(feature = "neural-mlx")]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AsyncRerankState {
     pub(crate) last_recompute_at: Option<Instant>,
     pub(crate) ema_key_gap_ms: f32,
     pub(crate) last_route_a_checkpoint_len: usize,
     pub(crate) pending_route_a_gen: Option<GenerationId>,
+    #[cfg(feature = "neural-cpu")]
+    pub(crate) previous_page: Option<(GenerationId, usize, Vec<Candidate>)>,
     pub(crate) pending_tier2_gen: Option<GenerationId>,
 }
 
-#[cfg(feature = "neural-mlx")]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 impl AsyncRerankState {
     pub(crate) fn clear(&mut self) {
         self.last_recompute_at = None;
         self.ema_key_gap_ms = 0.0;
         self.last_route_a_checkpoint_len = 0;
         self.pending_route_a_gen = None;
+        #[cfg(feature = "neural-cpu")]
+        {
+            self.previous_page = None;
+        }
         self.pending_tier2_gen = None;
     }
 }
@@ -76,7 +82,7 @@ pub(crate) struct ComposingState {
     pub(crate) typo_rollback_prev_idx: Option<usize>,
     pub(crate) decode_cache: IncrementalDecodeCache,
     pub(crate) generation: GenerationId,
-    #[cfg(feature = "neural-mlx")]
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
     pub(crate) async_rerank: AsyncRerankState,
 }
 
@@ -95,7 +101,7 @@ impl Default for ComposingState {
             typo_rollback_prev_idx: None,
             decode_cache: IncrementalDecodeCache::default(),
             generation: GenerationId::default(),
-            #[cfg(feature = "neural-mlx")]
+            #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
             async_rerank: AsyncRerankState::default(),
         }
     }
@@ -153,7 +159,7 @@ impl ComposingState {
         self.tab_completion = None;
         self.typo_rollback_prev_idx = None;
         self.decode_cache.clear();
-        #[cfg(feature = "neural-mlx")]
+        #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
         self.async_rerank.clear();
     }
 

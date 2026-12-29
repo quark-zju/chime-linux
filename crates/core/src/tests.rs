@@ -1,8 +1,13 @@
+use std::{collections::HashMap, time::Instant};
+
 use super::*;
 use crate::voice_bridge::{
     generate_filler_deletion_proposals, is_high_information_entity, is_phonetic_repair_of_voice,
     strip_custom_voice_fillers,
 };
+
+#[cfg(feature = "neural-cpu")]
+mod cpu;
 
 fn key(ascii_char: u8, key_code: u16) -> KeyEvent {
     KeyEvent {
@@ -2548,7 +2553,7 @@ fn route_a_merge_keeps_short_phrase_top4_and_interleaves_overflow_before_rare_si
     );
 }
 
-#[cfg(feature = "neural-mlx")]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 #[test]
 fn route_a_merge_never_drops_exact_stage1_words_or_lets_single_rejection_bury_habit() {
     use chime_decoder::{Candidate, MatchKind};

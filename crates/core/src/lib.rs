@@ -19,15 +19,17 @@ mod key_dispatch;
 pub mod metrics;
 pub mod personalize;
 pub mod punctuation;
-#[cfg(feature = "neural-mlx")]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 mod route_a;
+#[cfg(feature = "neural-cpu")]
+pub use route_a::{CpuReply, CpuRequest};
 pub mod sanitize;
 mod session;
 mod session_api;
 pub mod tuning;
 mod voice_bridge;
 
-#[cfg(feature = "neural-mlx")]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -286,15 +288,15 @@ impl ChimeEngine {
 
     /// Initializes an engine with pre-mounted [`Lexicon`], [`UserStore`], and optional MLX GPU
     /// worker (used by engine-level timing benchmarks and integration tests).
-    #[cfg(feature = "neural-mlx")]
     #[must_use]
     pub fn with_custom_assets(
         config: ChimeConfig,
         lexicon: Lexicon,
         user_store: UserStore,
-        async_reranker: Option<AsyncRerankHandle>,
+        #[cfg(feature = "neural-mlx")] async_reranker: Option<AsyncRerankHandle>,
         tuning: TuningConfig,
     ) -> Self {
+        #[cfg(feature = "neural-mlx")]
         if let Some(worker) = async_reranker.as_ref() {
             worker.set_search_config(tuning.beam, tuning.channel);
         }
@@ -306,7 +308,9 @@ impl ChimeEngine {
             user_store,
             variant_normalizer: VariantNormalizer::with_builtin_rules(),
             decoder: LatticeDecoder::new(),
+            #[cfg(feature = "neural-mlx")]
             async_reranker,
+            #[cfg(feature = "neural-mlx")]
             async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
@@ -392,7 +396,7 @@ impl ChimeEngine {
         }
     }
 
-    #[cfg(feature = "neural-mlx")]
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
     fn active_dynamic_entities(
         &self,
         lower_raw: &str,
@@ -614,7 +618,7 @@ pub(crate) fn is_cjk_hanzi(c: char) -> bool {
 /// Returns `true` when `lower_raw` ends with an incomplete `1..=5` letter Pinyin syllable prefix
 /// (such as `"zho"`, `"zhon"`, `"jintia"`, `"zhongg"`, `"xua"`, `"qion"`, `"nia"`) immediately
 /// following either the start of input or a canonically segmentable prefix.
-#[cfg(any(feature = "neural-mlx", test))]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu", test))]
 pub(crate) fn has_incomplete_syllable_tail(lower_raw: &str) -> bool {
     let n = lower_raw.len();
     if n == 0 || !lower_raw.bytes().all(|b| b.is_ascii_lowercase()) {

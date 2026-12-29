@@ -11,12 +11,13 @@ workspace = true
 
 [features]
 default = ["neural-mlx"]
-neural-mlx = ["dep:chime-neural"]
+neural-mlx = ["dep:chime-neural", "chime-neural/metal"]
+neural-cpu = ["dep:chime-neural"]
 
 [dependencies]
 chime-decoder = { workspace = true }
 chime-lexicon = { workspace = true }
-chime-neural = { workspace = true, optional = true }
+chime-neural = { path = "../neural", default-features = false, optional = true }
 chime-phonetics = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

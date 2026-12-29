@@ -18,6 +18,38 @@ use crate::{
 use crate::{RouteADispatch, domain::GenerationId, has_incomplete_syllable_tail};
 
 impl ChimeEngine {
+    /// Only implicit commits may wait for a pending CPU result. Keep selection,
+    /// paging and the Microsoft shuangpin ing key responsive.
+    #[cfg(feature = "neural-cpu")]
+    #[must_use]
+    pub fn cpu_implicit_key(&self, ch: u8) -> bool {
+        ch == b' '
+            || (self.config.chinese_punctuation
+                && (ch == b'.' || PunctuationState::triggers_preedit_commit(ch))
+                && !(ch == b';'
+                    && (self.config.scheme == ShuangpinScheme::Microsoft
+                        || self.config.semicolon_apostrophe_select))
+                && !(self.config.bracket_paging && matches!(ch, b'[' | b']'))
+                && !(self.config.comma_period_paging && matches!(ch, b',' | b'.')))
+    }
+
+    /// Resolve a click that began on the page immediately before a CPU refresh.
+    #[cfg(feature = "neural-cpu")]
+    pub fn select_previous_page(
+        &mut self,
+        session_id: u64,
+        index: usize,
+        now: u64,
+    ) -> Option<EngineResponse> {
+        let idx = self.touch_session(session_id)?;
+        let comp = &mut self.sessions[idx].composing;
+        let (generation, start, page) = comp.async_rerank.previous_page.take()?;
+        if generation != comp.generation || comp.keys.is_empty() {
+            return None;
+        }
+        Some(self.commit_candidate_value(idx, page.get(index)?, start + index, now))
+    }
+
     /// Returns `true` while an asynchronous Route A neural beam decode is still in flight for
     /// `session_id`'s current keystroke generation.
     #[cfg(not(feature = "neural-mlx"))]
