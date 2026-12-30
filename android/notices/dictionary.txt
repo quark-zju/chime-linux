@@ -1,0 +1,25 @@
+内置词库 core.imedict
+
+APK 使用 Chime v0.46.0 的 macOS 应用中发布的编译词库。随 APK 附带的 NOTICE 保留该版本原有的来源和版权声明。
+https://github.com/tyrchen/chime/releases/tag/v0.46.0
+
+上游 NOTICE 列出的来源包括：
+
+• mozillazg 的 pinyin-data、phrase-pinyin-data 和 rust-pinyin（MIT）。
+https://github.com/mozillazg/pinyin-data
+https://github.com/mozillazg/phrase-pinyin-data
+https://github.com/mozillazg/rust-pinyin
+
+• Robyn Speer 的 wordfreq 词频数据（CC BY-SA 4.0），以及 Apache-2.0 下的 wordfreq 代码。wordfreq 的来源说明也列出了各语料贡献者，包括 Marc Brysbaert 等人的 SUBTLEX 词频表。
+https://github.com/rspeer/wordfreq#license
+https://creativecommons.org/licenses/by-sa/4.0/
+CC BY-SA 4.0 正文见 cc-by-sa-4.0.txt。
+
+• Sun Junyi 的 jieba 和 messense 的 jieba-rs 词频表（MIT）。
+https://github.com/fxsjy/jieba
+https://github.com/messense/jieba-rs
+
+• Alibaba Cloud Qwen Team 的 Qwen3-0.6B-Base 权重和词表（Apache-2.0）。
+https://huggingface.co/Qwen/Qwen3-0.6B-Base
+
+上游将词汇数据编译为 core.imedict。Android APK 原样携带该文件；上述来源各自的许可仍适用于其材料。原始 NOTICE 未给出该二进制文件各部分的完整来源版本和许可映射。
