@@ -84,3 +84,63 @@ fn cpu_click_uses_visible_page_once() -> Result<(), Box<dyn std::error::Error>> 
     assert!(!engine.cpu_implicit_key(b'1'));
     Ok(())
 }
+
+#[test]
+fn cpu_stable_top_prefix_survives_append_until_next_refresh()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("test.editor");
+    let now = 1_720_000_000;
+    for b in b"nihao" {
+        engine.process_key(sid, key(*b, 0), now);
+    }
+    let req = serde_json::to_value(engine.cpu_request(sid, now).ok_or("missing CPU request")?)?;
+    let parse = |v: &serde_json::Value| serde_json::from_value::<CpuReply>(v.clone());
+    let reply = serde_json::json!({
+        "session_id":sid,"generation_id":req["generation_id"],"keys":"nihao",
+        "elapsed_ms":1,"candidates":[{"text":"拟好","score":-1.0,"lm":-1.0,"channel":0.0,"is_exact":true,"consumed_bytes":5}]
+    });
+    let refreshed = engine
+        .cpu_apply(sid, parse(&reply)?, now)
+        .ok_or("no CPU refresh")?;
+    assert_eq!(refreshed.candidates[0].text, "拟好");
+
+    let mut latest = refreshed;
+    for b in b"ma" {
+        latest = engine.process_key(sid, key(*b, 0), now);
+    }
+    assert_eq!(latest.candidates[0].consumed_bytes, 7);
+    assert!(latest.candidates[0].text.starts_with("拟好"));
+
+    // The provisional top must not leak into the next Route A request as Stage-1 evidence.
+    let next_req = engine
+        .cpu_request(sid, now)
+        .ok_or("missing next CPU request")?;
+    let next_val = serde_json::to_value(&next_req)?;
+    assert_eq!(next_val["keys"], "nihaoma");
+    assert!(
+        !next_val.to_string().contains("拟好"),
+        "stable placeholder leaked into CPU request"
+    );
+    let next_gen = next_val["generation_id"].clone();
+    let next_reply = serde_json::json!({
+        "session_id":sid,"generation_id":next_gen,"keys":"nihaoma",
+        "elapsed_ms":1,"candidates":[{"text":"拟好吗","score":-1.0,"lm":-1.0,"channel":0.0,"is_exact":true,"consumed_bytes":7}]
+    });
+    let refreshed = engine
+        .cpu_apply(sid, parse(&next_reply)?, now)
+        .ok_or("no second CPU refresh")?;
+    assert_eq!(refreshed.candidates[0].text, "拟好吗");
+
+    let after_append = engine.process_key(sid, key(b'b', 0), now);
+    assert!(after_append.candidates[0].text.starts_with("拟好吗"));
+    let _ = engine.process_key(sid, key(0, 0x33), now);
+    let session = engine
+        .sessions
+        .iter()
+        .find(|session| session.id.raw() == sid)
+        .ok_or("missing session")?;
+    assert!(session.composing.stable_prefix.is_none());
+    assert!(session.composing.stable_placeholder.is_none());
+    Ok(())
+}

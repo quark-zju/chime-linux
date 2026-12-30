@@ -139,7 +139,7 @@ impl ChimeEngine {
             return false;
         }
         let raw_buf = sess.composing.keys.as_str().to_string();
-        let mut displayed = sess.composing.all_candidates.clone();
+        let mut displayed = sess.composing.decoder_candidates();
         emoji::strip_emoji_candidates(&mut displayed);
         datetime::strip_date_time_candidates(&mut displayed, &raw_buf);
         let mut rescored = displayed.clone();
@@ -170,6 +170,7 @@ impl ChimeEngine {
         let rest_part = rescored[lead_full_count..].to_vec();
         full_part.sort_by(|a, b| b.score.total_cmp(&a.score));
         full_part.extend(rest_part);
+        let frozen = res.elapsed_ms > freeze_ms && !displayed.is_empty() && !full_part.is_empty();
 
         sess.composing.all_candidates =
             apply_anti_jitter_freeze_window(&displayed, full_part, res.elapsed_ms, freeze_ms);
@@ -195,6 +196,10 @@ impl ChimeEngine {
                 is_developer_app: is_dev,
             },
         );
+        sess.composing.stable_placeholder = None;
+        if !frozen {
+            sess.composing.remember_stable_prefix(&raw_buf);
+        }
         res_sid == target_sid
     }
 
@@ -242,7 +247,7 @@ impl ChimeEngine {
         let app_bundle_id = self.sessions[pos].app_bundle_id.clone();
         let effective_left = self.effective_left_context(pos);
         let raw_clone = self.sessions[pos].composing.keys.as_str().to_string();
-        let mut displayed = self.sessions[pos].composing.all_candidates.clone();
+        let mut displayed = self.sessions[pos].composing.decoder_candidates();
         emoji::strip_emoji_candidates(&mut displayed);
         datetime::strip_date_time_candidates(&mut displayed, &raw_clone);
 
@@ -297,6 +302,12 @@ impl ChimeEngine {
         self.sessions[pos].composing.all_candidates = final_cands;
         self.normalize_and_dedup_candidates(pos);
         self.apply_emoji_suggestions(pos);
+        self.sessions[pos].composing.stable_placeholder = None;
+        if !ra.is_tier2 && !top1_was_frozen {
+            self.sessions[pos]
+                .composing
+                .remember_stable_prefix(&raw_clone);
+        }
         ra_sid == target_sid
     }
 

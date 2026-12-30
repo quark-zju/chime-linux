@@ -236,7 +236,7 @@ impl ChimeEngine {
             let app_bundle_id = self.sessions[idx].app_bundle_id.clone();
             let effective_left = self.effective_left_context(idx);
             let raw_clone = self.sessions[idx].composing.keys.as_str().to_string();
-            let mut displayed = self.sessions[idx].composing.all_candidates.clone();
+            let mut displayed = self.sessions[idx].composing.decoder_candidates();
             emoji::strip_emoji_candidates(&mut displayed);
             self.sessions[idx].composing.all_candidates = self.merge_route_a_candidates(
                 &app_bundle_id,
@@ -247,6 +247,10 @@ impl ChimeEngine {
                 ra.candidates,
             );
             self.normalize_and_dedup_candidates(idx);
+            self.sessions[idx].composing.stable_placeholder = None;
+            self.sessions[idx]
+                .composing
+                .remember_stable_prefix(&raw_clone);
         } else {
             self.counters.inc_commit_route_a_timeout();
         }
@@ -292,7 +296,7 @@ impl ChimeEngine {
     ) -> EngineResponse {
         if self.sessions[idx].composing.partial_prefix.is_empty()
             && self.sessions[idx].composing.initial_rejected_top1.is_none()
-            && let Some(top0) = self.sessions[idx].composing.all_candidates.first()
+            && let Some(top0) = self.sessions[idx].composing.first_decoder_candidate()
             && top0.consumed_bytes == buf_len
             && !matches!(top0.kind, MatchKind::CodeSwitch | MatchKind::Emoji)
             && (2..=6).contains(&top0.text.chars().count())
@@ -478,7 +482,7 @@ impl ChimeEngine {
             }
         } else if !is_ephemeral_dt
             && global_idx > 0
-            && let Some(top_rejected) = self.sessions[idx].composing.all_candidates.first()
+            && let Some(top_rejected) = self.sessions[idx].composing.first_decoder_candidate()
             && top_rejected.consumed_bytes == chosen.consumed_bytes
         {
             Some(top_rejected.text.clone())
