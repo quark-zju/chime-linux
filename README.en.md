@@ -1,3 +1,12 @@
+# Chime Linux
+
+This is my personal Linux port of [Chime](https://github.com/tyrchen/chime) for everyday keyboard input. It supports offline Pinyin and Shuangpin through Fcitx5.
+
+[Build and install (中文)](linux/README.md) · [简体中文](README.md) · [License](LICENSE)
+
+<details>
+<summary>Upstream Chime README (macOS)</summary>
+
 # Chime (Chime 拼音)
 
 <p>
@@ -353,3 +362,5 @@ If you find Chime, its Route A Pinyin-constrained neural decoder, distillation p
 ## License
 
 Licensed under `MIT + NO CLAUDE` (`MITNC-1.0`) — see [LICENSE](LICENSE). Third-party open lexical attributions are listed in [NOTICE](NOTICE).
+
+</details>

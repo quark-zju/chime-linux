@@ -1,3 +1,15 @@
+# Chime Linux
+
+This fork targets personal keyboard input on Linux and Android. Follow [the fork workflows](docs/agents/workflows.md) for development, testing, benchmarks and branch management.
+
+- Follow [the engineering preferences](agents/preferences.md) for configuration ownership, dependencies and build choices.
+- Leave both root READMEs unchanged unless explicitly requested.
+- Keep platform code in `linux/` and `android/` and shared Rust changes small to simplify rebases.
+- The upstream guide below is reference material. Its release, site, paper and voice workflows do not apply to this fork.
+
+<details>
+<summary>Upstream Chime contributor guide</summary>
+
 # Chime Repository Agent Guide
 
 This guide governs engineering, model iteration, documentation, and release workflows for **Chime** (`tyrchen/chime`), a 100% offline Apple Silicon neural Chinese Pinyin IME and bilingual voice dictation engine written in Rust, Swift 6, and MLX Metal.
@@ -67,3 +79,5 @@ Keep voice post-processing and model training cleanly separated into three layer
   ```
 - Never add `Co-Authored-By:` trailers or any AI tool attribution to commit messages, PR descriptions, or release notes.
 - Never commit untracked local scratch scripts (e.g., `tools/modal_v16_opt2.py`, `tools/prep_v16_opt2_local.py`).
+
+</details>
