@@ -27,6 +27,14 @@ impl AsRef<[u8]> for Backing {
     }
 }
 
+#[inline]
+fn ngram_slot(hash: u64, words: usize) -> (usize, u64) {
+    // Only the low bits index this power-of-two array, including on 32-bit hosts.
+    #[allow(clippy::cast_possible_truncation)]
+    let slot = ((hash >> 6) as usize) & (words - 1);
+    (slot, 1u64 << (hash & 63))
+}
+
 /// Zero-copy compiled dictionary backed either by `mmap` or an in-memory buffer.
 #[derive(Debug)]
 pub struct CompiledDict {
@@ -42,6 +50,8 @@ pub struct CompiledDict {
     skeleton_groups_off: usize,
     english_off: usize,
     word_records_off: usize,
+    // Shared negative filter for the adjacent bigram and trigram tables.
+    ngram_bits: Vec<u64>,
     bigrams_off: usize,
     trigrams_off: usize,
     continuations_off: usize,
@@ -138,7 +148,16 @@ impl CompiledDict {
         std::str::from_utf8(&buf[str_arena_off..str_arena_off + str_arena_len])
             .map_err(|_| LexiconError::InvalidCompiledDict("corrupt UTF-8 in string arena"))?;
 
+        // Most transitions tested during beam expansion are absent. Spend roughly
+        // 16 bits per entry to skip binary searches on definite misses.
+        let count = bigram_count + trigram_count;
+        let mut ngram_bits = vec![0u64; count.div_ceil(4).next_power_of_two()];
+        for offset in (bigrams_off..continuations_off).step_by(16) {
+            let (slot, bit) = ngram_slot(read_u64(buf, offset), ngram_bits.len());
+            ngram_bits[slot] |= bit;
+        }
         let mut dict = Self {
+            ngram_bits,
             backing,
             pinyin_group_count,
             skeleton_group_count,
@@ -711,6 +730,10 @@ impl CompiledDict {
         let buf = self.backing.as_ref();
         let mut lo = 0usize;
         let mut hi = count;
+        let (slot, bit) = ngram_slot(target_hash, self.ngram_bits.len());
+        if self.ngram_bits[slot] & bit == 0 {
+            return 0.0;
+        }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let off = table_off + mid * 16;
@@ -1200,7 +1223,7 @@ mod tests {
             .write_to_file(&path)
             .unwrap_or_else(|_| std::process::abort());
 
-        let mapped = CompiledDict::open_mmap(&path).unwrap_or_else(|_| std::process::abort());
+        let mut mapped = CompiledDict::open_mmap(&path).unwrap_or_else(|_| std::process::abort());
         let mut out = Vec::new();
         let ni = lookup_syllable("ni").unwrap_or(SyllableId(0));
         let hao = lookup_syllable("hao").unwrap_or(SyllableId(0));
@@ -1208,5 +1231,9 @@ mod tests {
         assert_eq!(out.first().map(|w| w.surface.as_str()), Some("你好"));
         assert!(mapped.bigram_bonus("端侧", "量化") > 1.0);
         assert!(mapped.trigram_bonus("保障", "公民", "权利") > 2.0);
+        // Even a saturated filter must not turn misses into positive scores.
+        mapped.ngram_bits.fill(u64::MAX);
+        assert_eq!(mapped.bigram_bonus("量化", "端侧"), 0.0);
+        assert_eq!(mapped.trigram_bonus("权利", "公民", "保障"), 0.0);
     }
 }
