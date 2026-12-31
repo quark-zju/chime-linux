@@ -93,6 +93,92 @@ fn char_readings(ch: char) -> SmallVec<[SyllableId; 4]> {
     out
 }
 
+/// Returns the raw and surface byte offsets of the longest prefix ending in a Han character
+/// with an unambiguous complete-syllable alignment. An unfinished final syllable also leaves
+/// the preceding complete syllable for Stage 1 to decode again. Literal ASCII spans may occur
+/// in the middle.
+#[must_use]
+pub fn complete_hanzi_prefix(
+    raw: &str,
+    surface: &str,
+    scheme: ShuangpinScheme,
+    fuzzy: FuzzyConfig,
+) -> Option<(usize, usize)> {
+    if !raw.is_ascii() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let mut offsets = vec![0];
+    let mut next = Vec::new();
+    let mut best = None;
+    let mut previous = None;
+    for (start, ch) in surface.char_indices() {
+        if ch == ' ' {
+            continue;
+        }
+        let readings = char_readings(ch);
+        for &offset in &offsets {
+            let tail = lower[offset..].trim_start_matches('\'');
+            let pos = lower.len() - tail.len();
+            if ch.is_ascii_alphanumeric() {
+                if tail.starts_with(ch.to_ascii_lowercase()) {
+                    next.push(pos + 1);
+                }
+            } else if !readings.is_empty() {
+                if scheme == ShuangpinScheme::Full {
+                    for len in 1..=tail.len().min(6) {
+                        let syllable = &tail[..len];
+                        if !syllable.as_bytes()[len - 1].is_ascii_lowercase() {
+                            break;
+                        }
+                        if fuzzy
+                            .lookup_exact(syllable)
+                            .is_some_and(|id| readings.contains(&id))
+                            || fuzzy
+                                .expand(syllable)
+                                .iter()
+                                .any(|(id, _)| readings.contains(id))
+                        {
+                            next.push(pos + len);
+                        }
+                    }
+                } else if let [first, second, ..] = tail.as_bytes()
+                    && expand_shuangpin_pair_with_fuzzy(scheme, *first, *second, &fuzzy)
+                        .iter()
+                        .any(|(id, _, _)| readings.contains(id))
+                {
+                    next.push(pos + 2);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        next.sort_unstable();
+        next.dedup();
+        let end = start + ch.len_utf8();
+        if !readings.is_empty() {
+            if end == surface.len() && next.contains(&raw.len()) {
+                best = Some((raw.len(), end));
+            } else if let [raw_end] = next.as_slice() {
+                previous = best.replace((*raw_end, end));
+            }
+        }
+        std::mem::swap(&mut offsets, &mut next);
+        next.clear();
+    }
+    let (raw_end, _) = best?;
+    let tail = lower[raw_end..].trim_start_matches('\'');
+    let unfinished = !offsets.contains(&raw.len())
+        && match scheme {
+            ShuangpinScheme::Full => chime_phonetics::is_proper_syllable_prefix(tail),
+            _ => {
+                matches!(tail.as_bytes(), [key] if !chime_phonetics::expand_shuangpin_initial(scheme, *key).is_empty())
+            }
+        };
+    if unfinished { previous } else { best }
+}
+
 /// Returns `true` if `a` equals `b` or `b` is an enabled 1-step fuzzy equivalent of `a`.
 fn syllable_matches_with_fuzzy(a: SyllableId, b: SyllableId, fuzzy: FuzzyConfig) -> bool {
     if a == b {
@@ -628,6 +714,38 @@ mod tests {
             assert!(
                 !v.is_violation(),
                 "single char `{raw}` -> `{ch}` must be exempt"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn complete_hanzi_prefix_stops_before_partial_syllables_and_english_tails() {
+        for (scheme, raw, surface, expected_raw, expected_text) in [
+            (ShuangpinScheme::Full, "nihaozho", "你好中", "ni", "你"),
+            (ShuangpinScheme::Xiaohe, "nihcu", "你好是", "ni", "你"),
+            (
+                ShuangpinScheme::Xiaohe,
+                "nihclinuxuijp'g",
+                "你好 Linux 世界国",
+                "nihclinuxui",
+                "你好 Linux 世",
+            ),
+            (
+                ShuangpinScheme::Full,
+                "nihaolinux",
+                "你好 Linux",
+                "nihao",
+                "你好",
+            ),
+        ] {
+            assert_eq!(
+                complete_hanzi_prefix(raw, surface, scheme, FuzzyConfig::default()),
+                Some((expected_raw.len(), expected_text.len()))
             );
         }
     }
