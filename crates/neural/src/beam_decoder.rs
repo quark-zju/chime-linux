@@ -8,12 +8,14 @@
 //! - Exact BPE marginalization (`logaddexp`) across distinct tokenizations of the same surface,
 //! - Optional right-boundary punctuation closure in `ClosedSentence` mode.
 
+#[cfg(feature = "metal")]
+use std::cell::RefCell;
 use std::{
-    cell::RefCell,
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(feature = "metal")]
 use chime_metal::{MetalBeamKv, MetalBi12lModel};
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use serde::{Deserialize, Serialize};
@@ -23,21 +25,74 @@ use crate::{
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
 };
 
-/// Logical KV handle for Route A beam search on zero-copy native Metal 3.1.
-#[derive(Debug, Clone)]
-pub(crate) struct BeamKvHandle(pub(crate) MetalBeamKv);
+/// An immutable branch handle. Cloning keeps the branch available to later beam steps.
+pub trait BeamKv: Clone {
+    /// Size of the handle's suffix storage for the incremental cache budget.
+    fn estimated_suffix_bytes(&self) -> usize;
+}
 
-impl BeamKvHandle {
-    const fn estimated_suffix_bytes(&self) -> usize {
+/// Inference operations used by Route A. Each batched result is row-major over
+/// parents and allowed IDs. Scores are full-vocabulary normalized log probabilities,
+/// even when only a subset of IDs is gathered. Advancing a parent leaves that parent
+/// valid for other branches. The two input slices for parents and next tokens have equal
+/// lengths, and returned handles correspond to the input parent order.
+pub trait BeamLmBackend: Copy {
+    /// Branch handle owned by this backend.
+    type Kv: BeamKv;
+
+    /// Invalidates saved beam handles and reclaims their slots.
+    fn reset_beam_pool(self);
+
+    /// Reports capacity for additional branch steps.
+    fn free_beam_slots(self) -> usize;
+
+    /// Returns a root branch and full-vocabulary next-token log probabilities.
+    fn ensure_prefix_cached(
+        self,
+        prefix_ids: &[u32],
+        lora_scales: &[f32],
+    ) -> Option<(Self::Kv, Vec<f32>)>;
+
+    /// Advances each parent by one token and returns sparse scores plus child handles.
+    fn step_beams_gather_lps(
+        self,
+        parents: &[&Self::Kv],
+        next_tokens: &[u32],
+        allowed_ids: &[u32],
+        lora_scales: &[f32],
+    ) -> Option<(Vec<f32>, Vec<Self::Kv>)>;
+
+    /// Scores the same step without retaining child handles.
+    fn step_beams_gather_lps_no_kv(
+        self,
+        parents: &[&Self::Kv],
+        next_tokens: &[u32],
+        allowed_ids: &[u32],
+        lora_scales: &[f32],
+    ) -> Option<Vec<f32>>;
+}
+
+/// Logical KV handle for Route A beam search on zero-copy native Metal 3.1.
+#[cfg(feature = "metal")]
+#[derive(Debug, Clone)]
+pub struct MetalBeamHandle(pub(crate) MetalBeamKv);
+
+#[cfg(feature = "metal")]
+impl BeamKv for MetalBeamHandle {
+    fn estimated_suffix_bytes(&self) -> usize {
         self.0.slots.len() * std::mem::size_of::<u32>()
     }
 }
 
 /// Native Metal 3.1 LM engine dispatch for Route A constrained beam search (`clade:RFC-66`).
+#[cfg(feature = "metal")]
 #[derive(Clone, Copy)]
-pub(crate) struct BeamLmBackend<'a>(pub(crate) &'a RefCell<MetalBi12lModel>);
+pub(crate) struct MetalBeamBackend<'a>(pub(crate) &'a RefCell<MetalBi12lModel>);
 
-impl BeamLmBackend<'_> {
+#[cfg(feature = "metal")]
+impl BeamLmBackend for MetalBeamBackend<'_> {
+    type Kv = MetalBeamHandle;
+
     fn reset_beam_pool(self) {
         self.0.borrow_mut().reset_beam_pool();
     }
@@ -50,7 +105,7 @@ impl BeamLmBackend<'_> {
         self,
         prefix_ids: &[u32],
         lora_scales: &[f32],
-    ) -> Option<(BeamKvHandle, Vec<f32>)> {
+    ) -> Option<(MetalBeamHandle, Vec<f32>)> {
         let mut m = self.0.borrow_mut();
         m.ensure_prefix_cached_with_scales(prefix_ids, lora_scales)
             .ok()?;
@@ -58,16 +113,16 @@ impl BeamLmBackend<'_> {
         if lps.is_empty() {
             return None;
         }
-        Some((BeamKvHandle(m.root_beam_kv()), lps.to_vec()))
+        Some((MetalBeamHandle(m.root_beam_kv()), lps.to_vec()))
     }
 
     fn step_beams_gather_lps(
         self,
-        parents: &[&BeamKvHandle],
+        parents: &[&MetalBeamHandle],
         next_tokens: &[u32],
         allowed_ids: &[u32],
         lora_scales: &[f32],
-    ) -> Option<(Vec<f32>, Vec<BeamKvHandle>)> {
+    ) -> Option<(Vec<f32>, Vec<MetalBeamHandle>)> {
         let p_metal: Vec<&MetalBeamKv> = parents.iter().map(|p| &p.0).collect();
         let (lps, kvs) = self
             .0
@@ -80,12 +135,12 @@ impl BeamLmBackend<'_> {
                 true,
             )
             .ok()?;
-        Some((lps, kvs.into_iter().map(BeamKvHandle).collect()))
+        Some((lps, kvs.into_iter().map(MetalBeamHandle).collect()))
     }
 
     fn step_beams_gather_lps_no_kv(
         self,
-        parents: &[&BeamKvHandle],
+        parents: &[&MetalBeamHandle],
         next_tokens: &[u32],
         allowed_ids: &[u32],
         lora_scales: &[f32],
@@ -152,15 +207,17 @@ pub struct DynamicEntity {
 }
 
 /// Decoded candidate returned by Route A neural beam search.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NeuralBeamCandidate {
     /// Decoded UTF-8 surface string (with clean mixed Chinese-English spacing).
     pub text: String,
     /// Exact Bayesian score `log P_LM(Y | C) + log P_channel(X | Y) (+ closure)`.
     pub score: f32,
     /// Pure LM log-probability component.
+    #[serde(rename = "lm")]
     pub lm_log_prob: f32,
     /// Pure phonetic/keystroke channel cost (`0.0` for exact match).
+    #[serde(rename = "channel")]
     pub channel_cost: f32,
     /// True if every syllable in the winning path matched canonically without fuzzy/typo edits.
     pub is_exact: bool,
@@ -245,11 +302,11 @@ struct SurprisalSpike {
 }
 
 #[derive(Debug, Clone)]
-struct BeamHyp {
+struct BeamHyp<K> {
     /// Decoded UTF-8 text accumulated so far (leading BPE whitespace normalized).
     text: String,
     /// Parent beam's evaluated KV-Cache (excluding `pending_token`). `None` means `root_kv`.
-    parent_kv: Option<BeamKvHandle>,
+    parent_kv: Option<K>,
     /// The token ID just emitted to reach this byte position, queued for lazy KV advancement.
     pending_token: u32,
     /// Exact marginalized `log P_LM(text | left_context)`.
@@ -271,7 +328,7 @@ struct BeamHyp {
     src_pos: usize,
 }
 
-impl BeamHyp {
+impl<K> BeamHyp<K> {
     #[inline]
     fn total_score(&self) -> f32 {
         self.lm_lp + self.channel_cost
@@ -291,37 +348,39 @@ impl BeamHyp {
     }
 }
 
-struct SingleDecodeOut {
+type BeamTransitions<K> = Vec<(usize, BeamHyp<K>)>;
+
+struct SingleDecodeOut<K> {
     cands: Vec<NeuralBeamCandidate>,
     top_spike1: SurprisalSpike,
-    saved_outgoing: Option<Vec<Vec<(usize, BeamHyp)>>>,
-    saved_root_kv: Option<BeamKvHandle>,
+    saved_outgoing: Option<Vec<BeamTransitions<K>>>,
+    saved_root_kv: Option<K>,
 }
 
 /// Lossless prefix snapshot passed from the primary decode into localized rescue passes (`Step 1b`,
 /// `Step 2` neighbor/swap, `Step 3` cross-syllable swap) so clean prefixes `0..resume_pos` pay ZERO
 /// Metal GPU recomputation.
-struct PrefixResume<'a> {
+struct PrefixResume<'a, K> {
     resume_pos: usize,
     max_dst: usize,
-    saved_outgoing: &'a [Vec<(usize, BeamHyp)>],
-    root_kv: &'a BeamKvHandle,
+    saved_outgoing: &'a [BeamTransitions<K>],
+    root_kv: &'a K,
 }
 
 /// Mutually exclusive prefix reuse strategy for a single Route A beam decode pass.
-enum PrefixReuse<'a> {
+enum PrefixReuse<'a, K> {
     /// Fresh decode from byte position `0`.
     Fresh,
-    /// Reuse incremental keystroke KV states from persistent [`RouteABeamCache`].
-    IncrementalCache(&'a mut RouteABeamCache),
+    /// Reuse incremental keystroke KV states from persistent [`BeamSearchCache`].
+    IncrementalCache(&'a mut BeamSearchCache<K>),
     /// Replay clean prefix transitions `0..resume_pos` from an in-flight primary decode snapshot.
-    SnapshotResume(PrefixResume<'a>),
+    SnapshotResume(PrefixResume<'a, K>),
 }
 
 /// Immutable per-request decode environment shared across primary and rescue Route A beam passes.
 #[allow(clippy::struct_excessive_bools)]
-struct BeamDecodeEnv<'a> {
-    backend: BeamLmBackend<'a>,
+struct BeamDecodeEnv<'a, B> {
+    backend: B,
     pinyin_index: &'a TokenPinyinIndex,
     left_context: &'a str,
     app_bundle_id: &'a str,
@@ -341,7 +400,7 @@ struct BeamDecodeEnv<'a> {
     cancel: Option<BeamCancelToken<'a>>,
 }
 
-impl BeamDecodeEnv<'_> {
+impl<B> BeamDecodeEnv<'_, B> {
     #[inline]
     fn is_cancelled(&self) -> bool {
         self.cancel.is_some_and(BeamCancelToken::is_cancelled)
@@ -349,17 +408,17 @@ impl BeamDecodeEnv<'_> {
 }
 
 /// Per-pass options varying between primary decode and on-demand rescue passes.
-struct PassOptions<'a> {
+struct PassOptions<'a, K> {
     raw_input: &'a str,
     lower_input: &'a str,
     beam_width: usize,
     channel_cfg: ChannelConfig,
     wide_beam_window: Option<(usize, usize)>,
     capture_snapshot: bool,
-    reuse: PrefixReuse<'a>,
+    reuse: PrefixReuse<'a, K>,
 }
 
-impl<'a> PassOptions<'a> {
+impl<'a, K> PassOptions<'a, K> {
     fn rescue(
         raw_input: &'a str,
         lower_input: &'a str,
@@ -707,13 +766,13 @@ pub(crate) fn apply_pronoun_symmetry(left_context: &str, cands: &mut [NeuralBeam
 /// Advances a beam's KV-Cache through every sub-token of a multi-token English word (`Obsidian`,
 /// `Kubernetes`, `TypeScript`, `VIP`, `hover`), accumulating the exact joint log-probability so
 /// Route A beam search and Stage-1 exact Bayesian scoring agree bit-for-bit.
-fn advance_en_multi(
-    backend: BeamLmBackend<'_>,
-    base_kv: &BeamKvHandle,
+fn advance_en_multi<B: BeamLmBackend>(
+    backend: B,
+    base_kv: &B::Kv,
     mtids: &[u32],
     first_lp: f32,
     lora_scales: &[f32],
-) -> Option<(BeamKvHandle, u32, f32)> {
+) -> Option<(B::Kv, u32, f32)> {
     debug_assert!(mtids.len() >= 2);
     let mut cur_kv = base_kv.clone();
     let mut acc_lp = first_lp;
@@ -731,8 +790,16 @@ fn advance_en_multi(
 /// transitions emitted from the stable prefix `0..reuse_until` (including cross-boundary
 /// multi-character tokens landing at `dst >= reuse_until`) are replayed with ZERO Metal GPU
 /// recomputation and ZERO dropped tokens.
-#[derive(Debug, Default)]
-pub struct RouteABeamCache {
+#[cfg(feature = "metal")]
+pub type RouteABeamCache = BeamSearchCache<MetalBeamHandle>;
+
+/// Incremental Route A cache for a single backend instance and its branch handles.
+///
+/// Clear the cache before replacing the model, changing its adapters, or changing the
+/// prefix tokenization independently of the left context. Do not reset the backend pool
+/// externally while the cache holds handles.
+#[derive(Debug)]
+pub struct BeamSearchCache<K> {
     left_context: String,
     app_bundle_id: String,
     scheme: ShuangpinScheme,
@@ -745,18 +812,36 @@ pub struct RouteABeamCache {
     /// Keying on spans rather than the full dynamic entity set prevents newly matching entities
     /// later in the sentence from invalidating cached prefix steps (`clade:RFC-64` M4.4).
     dyn_spans: Vec<(usize, usize, String)>,
-    /// Outgoing `(dst_byte, BeamHyp)` transitions emitted from each source byte `src in
+    /// Outgoing `(dst_byte, BeamHyp<K>)` transitions emitted from each source byte `src in
     /// 0..raw_input.len()`, capped by [`MAX_SAVED_OUTGOING_BYTES`] (`clade:RFC-64` M4.3).
-    saved_outgoing: Vec<Vec<(usize, BeamHyp)>>,
+    saved_outgoing: Vec<BeamTransitions<K>>,
     /// Saved `root_kv` used for `parent_kv = None` hypotheses.
-    saved_root_kv: Option<BeamKvHandle>,
+    saved_root_kv: Option<K>,
 }
 
-/// Hard GPU memory budget (`16 MiB`) for `RouteABeamCache::saved_outgoing` suffix KV snapshots
+/// Hard GPU memory budget (`16 MiB`) for `BeamSearchCache::saved_outgoing` suffix KV snapshots
 /// (`clade:RFC-64` M4.3).
 const MAX_SAVED_OUTGOING_BYTES: usize = 16 * 1024 * 1024;
 
-impl RouteABeamCache {
+impl<K> Default for BeamSearchCache<K> {
+    fn default() -> Self {
+        Self {
+            left_context: String::new(),
+            app_bundle_id: String::new(),
+            scheme: ShuangpinScheme::default(),
+            fuzzy: FuzzyConfig::default(),
+            pangu_spacing: false,
+            full_is_canonical: false,
+            beam_width: 0,
+            raw_input: String::new(),
+            dyn_spans: Vec::new(),
+            saved_outgoing: Vec::new(),
+            saved_root_kv: None,
+        }
+    }
+}
+
+impl<K: BeamKv> BeamSearchCache<K> {
     /// Clears all cached beam states and KV handles.
     pub fn clear(&mut self) {
         self.raw_input.clear();
@@ -776,7 +861,7 @@ impl RouteABeamCache {
                 .map(|(_, h)| {
                     h.parent_kv
                         .as_ref()
-                        .map_or(0, BeamKvHandle::estimated_suffix_bytes)
+                        .map_or(0, BeamKv::estimated_suffix_bytes)
                 })
                 .sum();
             if total_bytes.saturating_add(bucket_bytes) > MAX_SAVED_OUTGOING_BYTES {
@@ -791,7 +876,7 @@ impl RouteABeamCache {
     }
 }
 
-fn is_ppl_catastrophic(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+fn is_ppl_catastrophic<K>(out: &SingleDecodeOut<K>, bcfg: BeamSearchConfig) -> bool {
     out.cands.first().is_none_or(|c| {
         #[allow(clippy::cast_precision_loss)]
         let extra_chars = c.text.chars().count().saturating_sub(1) as f32;
@@ -801,7 +886,7 @@ fn is_ppl_catastrophic(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
     })
 }
 
-fn is_distressed(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+fn is_distressed<K>(out: &SingleDecodeOut<K>, bcfg: BeamSearchConfig) -> bool {
     is_ppl_catastrophic(out, bcfg) || out.top_spike1.surprisal >= bcfg.spike_rescue_threshold
 }
 
@@ -831,11 +916,11 @@ fn merge_into_primary(
     changed
 }
 
-fn merge_rescue_out(
-    env: &BeamDecodeEnv<'_>,
+fn merge_rescue_out<B: BeamLmBackend>(
+    env: &BeamDecodeEnv<'_, B>,
     beam_width: usize,
-    primary_out: &mut SingleDecodeOut,
-    rescue_out: SingleDecodeOut,
+    primary_out: &mut SingleDecodeOut<B::Kv>,
+    rescue_out: SingleDecodeOut<B::Kv>,
 ) {
     let prev_top_score = primary_out
         .cands
@@ -856,11 +941,11 @@ fn merge_rescue_out(
     );
 }
 
-fn make_resume_snapshot(
-    primary_out: &SingleDecodeOut,
+fn make_resume_snapshot<K>(
+    primary_out: &SingleDecodeOut<K>,
     resume_pos: usize,
     max_dst: usize,
-) -> PrefixReuse<'_> {
+) -> PrefixReuse<'_, K> {
     if resume_pos >= 2
         && let Some(ref snap) = primary_out.saved_outgoing
         && let Some(ref rkv) = primary_out.saved_root_kv
@@ -877,7 +962,7 @@ fn make_resume_snapshot(
     }
 }
 
-fn has_ascii_code_switch_cand(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+fn has_ascii_code_switch_cand<K>(out: &SingleDecodeOut<K>, bcfg: BeamSearchConfig) -> bool {
     !is_ppl_catastrophic(out, bcfg)
         && out
             .cands
@@ -893,9 +978,9 @@ struct SwapRescueSpec {
     swap_cost: f32,
 }
 
-fn run_swap_repairs(
-    env: &BeamDecodeEnv<'_>,
-    primary_out: &mut SingleDecodeOut,
+fn run_swap_repairs<B: BeamLmBackend>(
+    env: &BeamDecodeEnv<'_, B>,
+    primary_out: &mut SingleDecodeOut<B::Kv>,
     repairs: &[(usize, String)],
     spec: SwapRescueSpec,
 ) {
@@ -929,9 +1014,9 @@ fn run_swap_repairs(
     }
 }
 
-fn run_escalation_and_garden_path(
-    env: &BeamDecodeEnv<'_>,
-    primary_out: &mut SingleDecodeOut,
+fn run_escalation_and_garden_path<B: BeamLmBackend>(
+    env: &BeamDecodeEnv<'_, B>,
+    primary_out: &mut SingleDecodeOut<B::Kv>,
     raw_input: &str,
     lower_input: &str,
     beam_width: usize,
@@ -992,8 +1077,9 @@ fn run_escalation_and_garden_path(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn decode_constrained_beam_with_backend(
-    backend: BeamLmBackend<'_>,
+/// Runs Route A search with the supplied language model and optional incremental cache.
+pub fn decode_constrained_beam_with_backend<B: BeamLmBackend>(
+    backend: B,
     pinyin_index: &TokenPinyinIndex,
     left_context: &str,
     app_bundle_id: &str,
@@ -1008,7 +1094,7 @@ pub(crate) fn decode_constrained_beam_with_backend(
     mode: ScoringMode,
     beam_width: usize,
     is_pinyin_conditioned: bool,
-    mut beam_cache: Option<&mut RouteABeamCache>,
+    mut beam_cache: Option<&mut BeamSearchCache<B::Kv>>,
     dynamic_entities: &[DynamicEntity],
     cancel: Option<BeamCancelToken<'_>>,
     bcfg: BeamSearchConfig,
@@ -1124,9 +1210,9 @@ pub(crate) fn decode_constrained_beam_with_backend(
     primary_out.cands
 }
 
-fn run_non_canonical_rescues(
-    env: &BeamDecodeEnv<'_>,
-    primary_out: &mut SingleDecodeOut,
+fn run_non_canonical_rescues<B: BeamLmBackend>(
+    env: &BeamDecodeEnv<'_, B>,
+    primary_out: &mut SingleDecodeOut<B::Kv>,
     raw_input: &str,
     lower_input: &str,
     beam_width: usize,
@@ -1220,9 +1306,9 @@ fn collect_valid_adjacent_swaps(
     repairs
 }
 
-fn run_canonical_typo_rescue(
-    env: &BeamDecodeEnv<'_>,
-    primary_out: &mut SingleDecodeOut,
+fn run_canonical_typo_rescue<B: BeamLmBackend>(
+    env: &BeamDecodeEnv<'_, B>,
+    primary_out: &mut SingleDecodeOut<B::Kv>,
     raw_input: &str,
     lower_input: &str,
     beam_width: usize,
@@ -1289,10 +1375,10 @@ fn run_canonical_typo_rescue(
 }
 
 #[allow(clippy::too_many_lines)]
-fn decode_constrained_beam_single(
-    env: &BeamDecodeEnv<'_>,
-    pass: PassOptions<'_>,
-) -> SingleDecodeOut {
+fn decode_constrained_beam_single<B: BeamLmBackend>(
+    env: &BeamDecodeEnv<'_, B>,
+    pass: PassOptions<'_, B::Kv>,
+) -> SingleDecodeOut<B::Kv> {
     let &BeamDecodeEnv {
         backend,
         pinyin_index,
@@ -1362,7 +1448,7 @@ fn decode_constrained_beam_single(
         Vec::new()
     };
 
-    let healed_root: Option<(BeamKvHandle, Vec<f32>, f32)> = if healed_matches.is_empty() {
+    let healed_root: Option<(B::Kv, Vec<f32>, f32)> = if healed_matches.is_empty() {
         None
     } else {
         let base_prefix = &prefix_ids[..prefix_ids.len() - 1];
@@ -1378,7 +1464,7 @@ fn decode_constrained_beam_single(
         }
     };
 
-    let (root_kv, root_lps_owned): (BeamKvHandle, Vec<f32>) = if let Some(ref pr) = prefix_resume {
+    let (root_kv, root_lps_owned): (B::Kv, Vec<f32>) = if let Some(ref pr) = prefix_resume {
         (pr.root_kv.clone(), Vec::new())
     } else {
         let Some((rkv, rlps)) = backend.ensure_prefix_cached(prefix_ids, lora_scales) else {
@@ -1552,7 +1638,7 @@ fn decode_constrained_beam_single(
         }
     }
 
-    let mut buckets: Vec<Vec<BeamHyp>> = vec![Vec::new(); n + 1];
+    let mut buckets: Vec<Vec<BeamHyp<B::Kv>>> = vec![Vec::new(); n + 1];
     let full_is_canonical = scheme == ShuangpinScheme::Full
         && chime_phonetics::can_segment_strict_orthography(lower_input);
 
@@ -1570,7 +1656,7 @@ fn decode_constrained_beam_single(
 
     let mut start_pos = 1usize;
     let mut reused_prefix = false;
-    let mut next_saved_outgoing: Option<Vec<Vec<(usize, BeamHyp)>>> =
+    let mut next_saved_outgoing: Option<Vec<BeamTransitions<B::Kv>>> =
         if (beam_cache.is_some() || capture_snapshot) && n >= 8 {
             Some(vec![Vec::new(); n])
         } else {
@@ -1803,7 +1889,8 @@ fn decode_constrained_beam_single(
         }
 
         // Exact BPE Marginalization: merge distinct tokenizations spelling the exact same string!
-        let mut merged_map: HashMap<String, BeamHyp> = HashMap::with_capacity(buckets[pos].len());
+        let mut merged_map: HashMap<String, BeamHyp<B::Kv>> =
+            HashMap::with_capacity(buckets[pos].len());
         for hyp in std::mem::take(&mut buckets[pos]) {
             if let Some(existing) = merged_map.get_mut(&hyp.text) {
                 let new_total_prob = logaddexp(existing.total_score(), hyp.total_score());
@@ -1822,7 +1909,7 @@ fn decode_constrained_beam_single(
                 merged_map.insert(hyp.text.clone(), hyp);
             }
         }
-        let mut active: Vec<BeamHyp> = merged_map.into_values().collect();
+        let mut active: Vec<BeamHyp<B::Kv>> = merged_map.into_values().collect();
         active.sort_by(|a, b| {
             b.total_score()
                 .total_cmp(&a.total_score())
@@ -1978,7 +2065,7 @@ fn decode_constrained_beam_single(
 
         // Advance ALL surviving beams at `pos` in ONE single `[B, 1]` Metal GPU forward pass
         // regardless of heterogeneous `parent_kv.seq_len`!
-        let parents: Vec<&BeamKvHandle> = active
+        let parents: Vec<&B::Kv> = active
             .iter()
             .map(|h| h.parent_kv.as_ref().unwrap_or(&root_kv))
             .collect();
@@ -2131,16 +2218,16 @@ fn is_obvious_traditional_char(c: char) -> bool {
     chime_phonetics::is_obvious_traditional_char(c)
 }
 
-fn apply_closure_bonus(
-    backend: BeamLmBackend<'_>,
-    root_kv: &BeamKvHandle,
-    active: &mut [BeamHyp],
+fn apply_closure_bonus<B: BeamLmBackend>(
+    backend: B,
+    root_kv: &B::Kv,
+    active: &mut [BeamHyp<B::Kv>],
     closure_token_ids: &[u32],
     closure_weight: f32,
     lora_scales: &[f32],
 ) {
     let m = closure_token_ids.len();
-    let parents: Vec<&BeamKvHandle> = active
+    let parents: Vec<&B::Kv> = active
         .iter()
         .map(|h| h.parent_kv.as_ref().unwrap_or(root_kv))
         .collect();
@@ -2160,6 +2247,9 @@ fn apply_closure_bonus(
         }
     }
 }
+
+#[cfg(test)]
+mod backend_tests;
 
 #[cfg(test)]
 mod tests {

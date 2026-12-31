@@ -5,44 +5,64 @@
 #![forbid(unsafe_code)]
 
 pub mod beam_decoder;
+pub mod cpu;
+#[cfg(feature = "metal")]
 mod metal_state;
 pub mod pinyin_trie;
+mod proposals;
+mod protocol;
 pub mod routing;
-#[cfg(test)]
+#[cfg(all(test, feature = "metal"))]
 mod tests;
+#[cfg(feature = "metal")]
 pub mod tier2;
+#[cfg(feature = "metal")]
 pub mod transformer;
 mod vocab;
+#[cfg(feature = "metal")]
 pub mod voice_rescue;
+#[cfg(feature = "metal")]
 pub mod worker;
 
+#[cfg(feature = "metal")]
 use std::{cell::RefCell, path::Path};
 
+#[cfg(feature = "metal")]
 use chime_metal::{MetalBi12lModel, MetalLoraRouterHead, MetalSmartPunctHead};
+#[cfg(feature = "metal")]
 pub use chime_metal::{MicroLoraTrainConfig, MicroLoraTrainStats};
+#[cfg(feature = "metal")]
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use thiserror::Error;
 
-use crate::{beam_decoder::decode_constrained_beam_with_backend, metal_state::MetalEngineState};
+#[cfg(feature = "metal")]
 pub use crate::{
-    beam_decoder::{
-        BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate, RouteABeamCache,
-        apply_session_entity_bonus,
-    },
-    pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
-    routing::{LoraMountSpec, LoraRouting, SMART_PUNCT_LABELS},
+    beam_decoder::RouteABeamCache,
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
     transformer::{ModelConfig, QuantizationConfig, TinyModelBuilder},
-    vocab::CompactVocab,
     voice_rescue::{TokenSurprisal, VoiceLmRescueRequest, VoiceLmRescueResult, VoiceRescueEdit},
     worker::{
         AsyncRerankHandle, AsyncWakeCallback, GhostJob, GhostResult, RerankJob, RerankResult,
-        RouteADecodeRequest, RouteAResult, VoiceLmRescueClient,
+        VoiceLmRescueClient,
     },
+};
+#[cfg(feature = "metal")]
+use crate::{beam_decoder::decode_constrained_beam_with_backend, metal_state::MetalEngineState};
+pub use crate::{
+    beam_decoder::{
+        BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate,
+        apply_session_entity_bonus,
+    },
+    pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
+    proposals::Stage1Proposals,
+    protocol::{RouteADecodeRequest, RouteAResult},
+    routing::{LoraMountSpec, LoraRouting, SMART_PUNCT_LABELS},
+    vocab::CompactVocab,
 };
 
 /// Returns `true` when an Apple Metal GPU device is available on this host.
 #[must_use]
+#[cfg(feature = "metal")]
 pub fn is_metal_available() -> bool {
     chime_metal::MetalContext::is_available()
 }
@@ -54,6 +74,7 @@ pub fn is_metal_available() -> bool {
 /// # Errors
 ///
 /// Returns [`NeuralError`] if `vocab.json`, `BI-12L` weights, or Metal training fails.
+#[cfg(feature = "metal")]
 pub fn train_personal_bi12l_lora(
     model_dir: &Path,
     sentences: &[String],
@@ -85,7 +106,7 @@ pub fn train_personal_bi12l_lora(
 }
 
 /// Scoring mode controlling right-boundary punctuation closure and logit calibration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ScoringMode {
     /// Complete candidate phrase or sentence: applies right-boundary punctuation closure.
     #[default]
@@ -114,6 +135,7 @@ pub enum NeuralError {
     Safetensors(String),
 }
 
+#[cfg(feature = "metal")]
 impl From<chime_metal::MetalError> for NeuralError {
     fn from(err: chime_metal::MetalError) -> Self {
         Self::Safetensors(err.to_string())
@@ -122,6 +144,7 @@ impl From<chime_metal::MetalError> for NeuralError {
 
 /// Thread-confined native Apple Metal 3.1 Qwen3 reranker owned exclusively by the worker actor.
 #[derive(Debug)]
+#[cfg(feature = "metal")]
 pub struct SafetensorsReranker {
     config: ModelConfig,
     engine: Box<MetalEngineState>,
@@ -137,6 +160,7 @@ pub struct SafetensorsReranker {
     channel_cfg: ChannelConfig,
 }
 
+#[cfg(feature = "metal")]
 impl SafetensorsReranker {
     /// Returns the active Route A [`BeamSearchConfig`].
     #[must_use]
@@ -628,6 +652,7 @@ pub(crate) fn format_lm_left_context(
     }
 }
 
+#[cfg(feature = "metal")]
 impl SafetensorsReranker {
     fn build_route_a_prefix_ids(
         &self,
@@ -727,25 +752,7 @@ impl SafetensorsReranker {
     /// [`DynamicEntity`] entries ready for direct Route A beam injection.
     #[must_use]
     pub fn prepare_dynamic_entities(&self, raw: &[(String, String, f32)]) -> Vec<DynamicEntity> {
-        let cap = self.channel_cfg.max_entity_bonus.clamp(0.5, 9.5);
-        let unk = self.vocab.unk_token;
-        raw.iter()
-            .filter_map(|(py, surf, boost)| {
-                let ids = self.vocab.encode(surf, false);
-                if ids.is_empty() || ids.contains(&unk) {
-                    return None;
-                }
-                #[allow(clippy::cast_precision_loss)]
-                let scaled_bonus = (*boost * (ids.len().max(1) as f32)).min(cap);
-                Some(DynamicEntity {
-                    pinyin: py.to_ascii_lowercase(),
-                    surface: surf.clone(),
-                    token_ids: ids,
-                    bonus: scaled_bonus,
-                    is_ascii: surf.is_ascii(),
-                })
-            })
-            .collect()
+        self.vocab.prepare_dynamic_entities(self.channel_cfg, raw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -964,133 +971,30 @@ impl SafetensorsReranker {
             return ncands;
         }
 
-        let mut to_score: Vec<(String, f32, bool)> = Vec::new();
-        let ch_cfg = self.channel_cfg;
-        let mut primary_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
-        let mut neighbor_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
-        let mut mixed_jp_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
-        let is_canonical_raw = chime_phonetics::can_segment_exact(&raw_input.to_ascii_lowercase());
-        let has_vowel_pinyin = raw_input.bytes().any(|b| {
-            matches!(
-                b.to_ascii_lowercase(),
-                b'a' | b'e' | b'i' | b'o' | b'u' | b'v'
-            )
-        });
-        let unk = self.vocab.unk_token;
-        for (txt, fallback_chan, fallback_exact) in extra_stage1_candidates {
-            if ncands.iter().any(|c| c.text == *txt)
-                || to_score.iter().any(|(existing, _, _)| existing == txt)
-            {
-                continue;
-            }
-            let aligned = self.pinyin_index.as_ref().and_then(|idx| {
-                let prim = primary_lattice.get_or_insert_with(|| {
-                    idx.build_token_lattice_with_config(raw_input, scheme, fuzzy, false, ch_cfg)
-                });
-                if let Some(res) = idx.exact_channel_cost_with_lattice(raw_input, txt, prim) {
-                    return Some(res);
-                }
-                if scheme == ShuangpinScheme::Full && !is_canonical_raw {
-                    let jp = mixed_jp_lattice.get_or_insert_with(|| {
-                        idx.build_token_lattice_with_config(
-                            raw_input,
-                            scheme,
-                            fuzzy,
-                            false,
-                            pinyin_trie::ChannelConfig {
-                                allow_mixed_jianpin: true,
-                                ..ch_cfg
-                            },
-                        )
-                    });
-                    if let Some(res) = idx.exact_channel_cost_with_lattice(raw_input, txt, jp) {
-                        return Some(res);
-                    }
-                }
-                if scheme == ShuangpinScheme::Full {
-                    let neigh = neighbor_lattice.get_or_insert_with(|| {
-                        idx.build_token_lattice_with_config(
-                            raw_input,
-                            scheme,
-                            fuzzy,
-                            false,
-                            pinyin_trie::ChannelConfig {
-                                enable_canonical_neighbor_typos: true,
-                                canonical_neighbor_window: None,
-                                ..ch_cfg
-                            },
-                        )
-                    });
-                    return idx.exact_channel_cost_with_lattice(raw_input, txt, neigh);
-                }
-                None
-            });
-            let (chan_cost, is_exact) = if let Some(res) = aligned {
-                res
-            } else {
-                // Skip unaligned non-exact Stage-1 proposals (`Fuzzy`/`TypoCorrected` like
-                // `nanning -> 南京`) that neither `primary_lattice` nor `neighbor_lattice`
-                // accepted, as well as standalone single-char archaic/bound ghost readings from
-                // `core.imedict` (`kuai -> 会`, `ji -> 给`) that `token_pinyin.json` excluded,
-                // while keeping multi-char Stage-1 exact compounds (`会计`, `便宜`, `给予`) intact!
-                let is_single_cjk = txt.chars().count() == 1
-                    && txt.chars().all(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c));
-                let all_in_vocab = !self.vocab.encode(txt, false).contains(&unk);
-                if !ncands.is_empty()
-                    && all_in_vocab
-                    && (!*fallback_exact || (has_vowel_pinyin && is_single_cjk))
-                {
-                    continue;
-                }
-                (*fallback_chan, *fallback_exact)
-            };
-            to_score.push((txt.clone(), chan_cost, is_exact));
-        }
-
-        if !to_score.is_empty() {
-            let bcfg = self.beam_cfg;
-            let lower_raw = raw_input.to_ascii_lowercase();
-            let is_single_syl = scheme == ShuangpinScheme::Full
-                && !raw_input.contains('\'')
-                && chime_phonetics::is_valid_syllable(&lower_raw);
-            let eff_mode = if is_single_syl
-                || (!left_context.trim().is_empty()
-                    && raw_input.len() <= bcfg.contextual_short_phrase_max_bytes)
-            {
-                ScoringMode::OpenContextual
-            } else {
-                mode
-            };
-            let texts: Vec<String> = to_score.iter().map(|(t, _, _)| t.clone()).collect();
+        let proposals = Stage1Proposals::prepare(
+            &self.vocab,
+            self.pinyin_index.as_ref(),
+            self.channel_cfg,
+            self.beam_cfg,
+            left_context,
+            raw_input,
+            scheme,
+            fuzzy,
+            mode,
+            extra_stage1_candidates,
+            &ncands,
+        );
+        let texts = proposals.texts();
+        if !texts.is_empty() {
             let lps = self.score_candidates_exact_bayesian_with_pinyin(
                 left_context,
                 app_bundle_id,
                 raw_input,
                 scheme,
                 &texts,
-                eff_mode,
+                proposals.mode,
             );
-            let mut extra_scored: Vec<NeuralBeamCandidate> = Vec::new();
-            for ((txt, chan_cost, is_exact), lp) in to_score.into_iter().zip(lps) {
-                if lp.is_finite() {
-                    extra_scored.push(NeuralBeamCandidate {
-                        text: txt,
-                        score: lp + chan_cost,
-                        lm_log_prob: lp,
-                        channel_cost: chan_cost,
-                        is_exact,
-                        consumed_bytes: raw_input.len(),
-                    });
-                }
-            }
-            if !extra_scored.is_empty() {
-                // Apply the same Cache-LM left-context repetition prior to Stage-1 proposals so
-                // Route A and Stage-1 candidates compete on an identical Bayesian manifold!
-                beam_decoder::apply_left_context_cache_bonus(left_context, &mut extra_scored);
-                ncands.extend(extra_scored);
-                ncands.sort_by(|a, b| b.score.total_cmp(&a.score));
-                beam_decoder::apply_pronoun_symmetry(left_context, &mut ncands);
-            }
+            proposals.merge(left_context, lps, &mut ncands);
         }
         ncands
     }
@@ -1587,6 +1491,7 @@ pub trait NeuralScoringPort {
     fn trim_memory(&mut self);
 }
 
+#[cfg(feature = "metal")]
 impl NeuralScoringPort for SafetensorsReranker {
     #[inline]
     fn score_batch_with_mode(
@@ -1613,5 +1518,36 @@ impl NeuralScoringPort for SafetensorsReranker {
     #[inline]
     fn trim_memory(&mut self) {
         Self::trim_memory(self);
+    }
+}
+
+impl CompactVocab {
+    /// Pre-tokenizes personal/session entity pairs `(compact_pinyin, surface, boost)` into
+    /// [`DynamicEntity`] entries ready for direct Route A beam injection.
+    #[must_use]
+    pub fn prepare_dynamic_entities(
+        &self,
+        channel: ChannelConfig,
+        raw: &[(String, String, f32)],
+    ) -> Vec<DynamicEntity> {
+        let cap = channel.max_entity_bonus.clamp(0.5, 9.5);
+        let unk = self.unk_token;
+        raw.iter()
+            .filter_map(|(py, surf, boost)| {
+                let ids = self.encode(surf, false);
+                if ids.is_empty() || ids.contains(&unk) {
+                    return None;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let scaled_bonus = (*boost * (ids.len().max(1) as f32)).min(cap);
+                Some(DynamicEntity {
+                    pinyin: py.to_ascii_lowercase(),
+                    surface: surf.clone(),
+                    token_ids: ids,
+                    bonus: scaled_bonus,
+                    is_ascii: surf.is_ascii(),
+                })
+            })
+            .collect()
     }
 }
