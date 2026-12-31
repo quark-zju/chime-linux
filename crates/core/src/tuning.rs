@@ -186,10 +186,10 @@ impl Default for FusionWeightsConfig {
 #[serde(default)]
 pub struct TuningConfig {
     /// Route A constrained beam search hyperparameters.
-    #[cfg(feature = "neural-mlx")]
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
     pub beam: chime_neural::BeamSearchConfig,
     /// Route A acoustic/keystroke channel lattice parameters.
-    #[cfg(feature = "neural-mlx")]
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
     pub channel: chime_neural::ChannelConfig,
     /// Candidate merge and personal-habit clamping parameters.
     pub merge: MergeTuningConfig,

@@ -267,7 +267,7 @@ impl EntityContextBus {
     }
 
     /// Returns recent cross-window committed CJK entities within the 30-min TTL.
-    #[cfg(feature = "neural-mlx")]
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
     #[must_use]
     pub(crate) fn active_recent_entities(&self) -> Vec<String> {
         let now = Instant::now();

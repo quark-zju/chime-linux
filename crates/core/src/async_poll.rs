@@ -3,20 +3,22 @@
 
 use std::sync::Arc;
 
-#[cfg(feature = "neural-mlx")]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 use chime_decoder::apply_anti_jitter_freeze_window;
 use chime_decoder::{Candidate, DecodeContext, LatticeDecoder, MatchKind, NeuralReranker};
 #[cfg(feature = "neural-mlx")]
 use chime_lexicon::UserStore;
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+use chime_neural::RouteAResult;
 #[cfg(feature = "neural-mlx")]
-use chime_neural::{GhostResult, RerankResult, RouteAResult};
+use chime_neural::{GhostResult, RerankResult};
 
 use crate::{
     ChimeEngine, EngineResponse,
     domain::{GenerationId, SessionId},
     extract_tab_only_completion,
 };
-#[cfg(feature = "neural-mlx")]
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 use crate::{datetime, emoji};
 
 impl ChimeEngine {
@@ -196,7 +198,7 @@ impl ChimeEngine {
         res_sid == target_sid
     }
 
-    #[cfg(feature = "neural-mlx")]
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
     pub(crate) fn apply_route_a_result(
         &mut self,
         ra: RouteAResult,
