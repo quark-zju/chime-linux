@@ -1,0 +1,12 @@
+[Unit]
+Description=Chime keyboard inference for one input method connection
+
+[Service]
+ExecStart=/usr/lib/chime/chime-cpu
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+TimeoutStopSec=5

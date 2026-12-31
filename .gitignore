@@ -1,3 +1,7 @@
+# Local build/test cache.
+/.build/
+# Previous cache directory name; keep existing checkouts clean.
+/.bench/
 /target
 /dist
 /macos/.build

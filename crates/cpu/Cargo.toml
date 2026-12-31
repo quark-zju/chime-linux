@@ -37,3 +37,8 @@ features = ["neural-cpu"]
 [[example]]
 name = "ime"
 required-features = ["chime-core"]
+
+[[bin]]
+name = "chime-cpu"
+path = "../../linux/cpu/native.rs"
+required-features = ["linux-worker"]

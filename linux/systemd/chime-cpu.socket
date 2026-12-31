@@ -1,0 +1,12 @@
+[Unit]
+Description=Chime keyboard inference socket
+
+[Socket]
+ListenStream=%t/chime-cpu.sock
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
