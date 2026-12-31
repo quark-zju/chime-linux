@@ -893,7 +893,7 @@ impl ChimeEngine {
         raw_clone: &str,
         mut cands: Vec<Candidate>,
         timing: TimingBudgetConfig,
-    ) -> Vec<Candidate> {
+    ) -> (Vec<Candidate>, bool) {
         let has_left_ctx = !effective_left.trim().is_empty();
         let lead_full_count = cands
             .iter()
@@ -981,7 +981,7 @@ impl ChimeEngine {
                         cands[idx] = updated;
                     }
                 }
-                return cands;
+                return (cands, true);
             }
         }
 
@@ -1045,7 +1045,7 @@ impl ChimeEngine {
             .map(|(i, _)| i)
             .collect();
         if scored_indices.len() < 2 {
-            return reassemble(all_full, middle_partial, raw_fallback);
+            return (reassemble(all_full, middle_partial, raw_fallback), false);
         }
         let full_texts: Vec<String> = scored_indices
             .iter()
@@ -1089,7 +1089,7 @@ impl ChimeEngine {
         let Some(bonuses) =
             worker.submit_with_budget(job, Duration::from_millis(timing.sentence_rerank_budget_ms))
         else {
-            return reassemble(all_full, middle_partial, raw_fallback);
+            return (reassemble(all_full, middle_partial, raw_fallback), false);
         };
         let env_before = scored_indices
             .iter()
@@ -1122,6 +1122,6 @@ impl ChimeEngine {
             chime_decoder::apply_unmarked_pronoun_symmetry(&mut all_full, raw_clone.len());
         }
         let _ = is_single_syl_ctx;
-        reassemble(all_full, middle_partial, raw_fallback)
+        (reassemble(all_full, middle_partial, raw_fallback), true)
     }
 }

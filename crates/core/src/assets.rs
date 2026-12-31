@@ -281,6 +281,13 @@ impl ChimeEngine {
         if let Some(dir) = &self.app_support_dir {
             config.save(&dir.join("config.toml"))?;
         }
+        #[cfg(feature = "neural-mlx")]
+        if config.scheme != self.config.scheme || config.fuzzy != self.config.fuzzy {
+            // The visible page still needs its original ordering until the next decode.
+            for session in &mut self.sessions {
+                session.composing.stable_prefix = None;
+            }
+        }
         self.config = config;
         if tier2_changed {
             self.sync_tier2_worker();

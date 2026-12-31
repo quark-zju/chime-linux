@@ -4,6 +4,8 @@
 #[cfg(feature = "neural-mlx")]
 use std::time::Instant;
 
+#[cfg(feature = "neural-mlx")]
+use chime_decoder::IncrementalDecodeCache;
 use chime_decoder::{Candidate, DecodeContext, MatchKind};
 use chime_phonetics::{
     ShuangpinScheme, TouchKeyHint, char_tone_mask_for_syllable, format_segmented_preedit,
@@ -923,6 +925,8 @@ impl ChimeEngine {
             self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
             return self.build_snapshot(idx, true, committed);
         }
+        #[cfg(feature = "neural-mlx")]
+        self.sessions[idx].composing.clear_stable_display();
         self.sessions[idx].composing.all_candidates.clear();
         self.build_snapshot(idx, true, String::new())
     }
@@ -936,16 +940,16 @@ impl ChimeEngine {
         raw_clone: &str,
         now_epoch_secs: u64,
         cands: Vec<Candidate>,
-    ) -> Vec<Candidate> {
+    ) -> (Vec<Candidate>, bool) {
         let (burst_coalesce_ms, need_cache_checkpoint) =
             self.record_recompute_burst(idx, raw_clone);
         if self.sessions[idx].composing.user_touched_candidates
             || !self.sessions[idx].composing.partial_prefix.is_empty()
         {
-            return cands;
+            return (cands, false);
         }
         let Some(worker) = &self.async_reranker else {
-            return cands;
+            return (cands, false);
         };
         let app_clone = self.sessions[idx].app_bundle_id.clone();
         match self.dispatch_route_a(
@@ -965,7 +969,7 @@ impl ChimeEngine {
                 if worker.has_tier2() {
                     self.sessions[idx].composing.async_rerank.pending_tier2_gen = Some(gen_id);
                 }
-                route_a_cands
+                (route_a_cands, true)
             }
             RouteADispatch::PendingAsync => {
                 self.sessions[idx]
@@ -975,9 +979,9 @@ impl ChimeEngine {
                 if worker.has_tier2() {
                     self.sessions[idx].composing.async_rerank.pending_tier2_gen = Some(gen_id);
                 }
-                cands
+                (cands, false)
             }
-            RouteADispatch::SkipMidSyllable => cands,
+            RouteADispatch::SkipMidSyllable => (cands, false),
             RouteADispatch::NotEligible => Self::rerank_candidates_with_budget(
                 worker,
                 self.sessions[idx].id.raw(),
@@ -989,6 +993,98 @@ impl ChimeEngine {
                 self.tuning.timing,
             ),
         }
+    }
+
+    /// Build a provisional whole-sentence top candidate by keeping the last neural-approved
+    /// prefix and decoding only the newly appended raw suffix with Stage 1.
+    #[cfg(feature = "neural-mlx")]
+    fn stable_prefix_placeholder(
+        &self,
+        idx: usize,
+        raw: &str,
+        context: &DecodeContext<'_>,
+    ) -> Option<Candidate> {
+        let comp = &self.sessions[idx].composing;
+        if self.inline_english_mode
+            || comp.user_touched_candidates
+            || comp.grid_expanded
+            || comp.selected_global_idx != 0
+            || !comp.partial_prefix.is_empty()
+        {
+            return None;
+        }
+        let stable = comp.stable_prefix.as_ref()?;
+        let suffix = raw.strip_prefix(&stable.raw)?;
+        if suffix.is_empty() {
+            return None;
+        }
+        let suffix_left = format!("{}{}", context.left_context, stable.candidate.text);
+        let ctx = DecodeContext {
+            left_context: &suffix_left,
+            touch_hints: &context.touch_hints[stable.raw.len()..],
+            ..*context
+        };
+        let mut scratch = IncrementalDecodeCache::default();
+        let suffix_candidates = self.decoder.decode_incremental(
+            suffix,
+            &self.lexicon,
+            &self.user_store,
+            &ctx,
+            &mut scratch,
+        );
+        // Prefer a full decode. If only part of the suffix is recognized, leave
+        // the remaining keys in preedit instead of appending them as English.
+        let suffix_top = suffix_candidates
+            .iter()
+            .find(|c| {
+                c.consumed_bytes == suffix.len()
+                    && !c.text.is_empty()
+                    && !matches!(c.kind, MatchKind::Completion | MatchKind::Emoji)
+                    && (c.kind != MatchKind::CodeSwitch
+                        || !c.text.eq_ignore_ascii_case(suffix)
+                        || self.lexicon.is_known_valid_english(suffix))
+            })
+            .or_else(|| {
+                // Never displace a whole-sentence prediction with a partial result.
+                if comp.all_candidates.first()?.consumed_bytes == raw.len() {
+                    return None;
+                }
+                suffix_candidates.iter().find(|c| {
+                    c.kind == MatchKind::Exact
+                        && !c.text.is_empty()
+                        && (1..suffix.len()).contains(&c.consumed_bytes)
+                })
+            });
+        let Some(suffix_top) = suffix_top else {
+            // Never append literal keys for an unfinished Shuangpin pair.
+            if self.config.scheme != ShuangpinScheme::Full
+                || !crate::has_incomplete_syllable_tail(suffix)
+            {
+                return None;
+            }
+            let joined = apply_boundary_pangu_spacing(
+                &stable.candidate.text,
+                suffix,
+                self.config.pangu_spacing,
+            );
+            return Some(Candidate {
+                text: format!("{}{joined}", stable.candidate.text),
+                score: stable.candidate.score,
+                kind: MatchKind::CodeSwitch,
+                consumed_bytes: raw.len(),
+            });
+        };
+        let joined = apply_boundary_pangu_spacing(
+            &stable.candidate.text,
+            &suffix_top.text,
+            self.config.pangu_spacing,
+        );
+        Some(Candidate {
+            text: format!("{}{joined}", stable.candidate.text),
+            score: stable.candidate.score + suffix_top.score,
+            kind: suffix_top.kind,
+            consumed_bytes: stable.raw.len() + suffix_top.consumed_bytes,
+        })
     }
 
     pub(crate) fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
@@ -1034,10 +1130,10 @@ impl ChimeEngine {
             &mut self.sessions[idx].composing.decode_cache,
         );
         #[cfg(feature = "neural-mlx")]
-        let cands = self.dispatch_recompute_neural_stage(
+        let (cands, neural_applied) = self.dispatch_recompute_neural_stage(
             idx,
             gen_id,
-            effective_left,
+            effective_left.clone(),
             &raw_clone,
             now_epoch_secs,
             cands,
@@ -1045,6 +1141,10 @@ impl ChimeEngine {
         #[cfg(not(feature = "neural-mlx"))]
         let _ = gen_id;
 
+        #[cfg(feature = "neural-mlx")]
+        {
+            self.sessions[idx].composing.stable_placeholder = None;
+        }
         self.sessions[idx].composing.all_candidates = cands;
         self.normalize_and_dedup_candidates(idx);
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
@@ -1054,6 +1154,19 @@ impl ChimeEngine {
         self.sessions[idx].composing.tab_completion =
             extract_tab_only_completion(&mut self.sessions[idx].composing.all_candidates);
         self.apply_emoji_suggestions(idx);
+        #[cfg(feature = "neural-mlx")]
+        {
+            if neural_applied {
+                self.sessions[idx].composing.remember_stable_prefix(
+                    &raw_clone,
+                    self.config.scheme,
+                    self.config.fuzzy,
+                );
+            } else if let Some(placeholder) = self.stable_prefix_placeholder(idx, &raw_clone, &ctx)
+            {
+                self.sessions[idx].composing.show_stable_top(placeholder);
+            }
+        }
 
         self.build_snapshot(idx, true, String::new())
     }

@@ -3486,3 +3486,151 @@ fn reg291_expanded_grid_prunes_long_sentence_viterbi_spam_and_promotes_winning_p
         "whole-phrase static poem `床前明月光` must remain preserved in overflow"
     );
 }
+
+#[cfg(feature = "neural-mlx")]
+mod stable_prefix {
+    use super::*;
+
+    fn result(sid: u64, generation: u64) -> chime_neural::RouteAResult {
+        chime_neural::RouteAResult {
+            session_id: sid,
+            generation_id: generation,
+            candidates: vec![make_neural_cand("拟好", -1.0, 0.0, true, 5)],
+            elapsed_ms: 1,
+            is_tier2: false,
+        }
+    }
+
+    fn start() -> (ChimeEngine, u64, u64) {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("editor");
+        for b in *b"nihao" {
+            engine.process_key(sid, key(b, 0), 100);
+        }
+        let generation = engine.sessions[0].composing.generation.raw();
+        assert!(engine.apply_route_a_result(result(sid, generation), SessionId(sid), 60, 100));
+        (engine, sid, generation)
+    }
+
+    #[test]
+    fn append_preserves_neural_top_without_changing_fusion_input() {
+        let (mut engine, sid, generation) = start();
+        engine.process_key(sid, key(b'm', 0), 100);
+        let page = engine.process_key(sid, key(b'a', 0), 100);
+        assert!(page.candidates[0].text.starts_with("拟好"));
+        assert_eq!(page.candidates[0].consumed_bytes, 7);
+        assert!(!engine.apply_route_a_result(result(sid, generation), SessionId(sid), 60, 100));
+        let comp = &engine.sessions[0].composing;
+        assert_eq!(comp.first_decoder_candidate().unwrap().text, "你好吗");
+        assert!(
+            comp.decoder_candidates()
+                .iter()
+                .all(|c| !c.text.starts_with("拟好"))
+        );
+        let other = engine.create_session("browser");
+        for b in *b"nihaoma" {
+            engine.process_key(other, key(b, 0), 100);
+        }
+        assert_eq!(
+            engine.sessions[0].composing.decoder_candidates(),
+            engine.sessions[1].composing.all_candidates
+        );
+    }
+
+    #[test]
+    fn case_restored_english_survives_the_next_syllable() {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("editor");
+        let raw = "shiyonglinux";
+        for b in raw.bytes() {
+            engine.process_key(sid, key(b, 0), 100);
+        }
+        let mut reply = result(sid, engine.sessions[0].composing.generation.raw());
+        reply.candidates = vec![make_neural_cand("使用 Linux", -1.0, 0.0, true, raw.len())];
+        assert!(engine.apply_route_a_result(reply, SessionId(sid), 60, 100));
+        for b in *b"xuyao" {
+            let page = engine.process_key(sid, key(b, 0), 100);
+            assert!(
+                page.candidates[0].text.starts_with("使用 Linux"),
+                "{:?}",
+                page.candidates[0]
+            );
+        }
+    }
+
+    #[test]
+    fn late_refresh_freezes_the_visible_top_without_feeding_it_back() {
+        let (mut engine, sid, _) = start();
+        engine.tuning.timing.exempt_uninteracted_freeze = false;
+        for b in *b"ma" {
+            engine.process_key(sid, key(b, 0), 100);
+        }
+        let comp = &engine.sessions[0].composing;
+        let visible = comp.all_candidates[0].clone();
+        let mut late = result(sid, comp.generation.raw());
+        late.elapsed_ms = 10_000;
+        late.candidates = vec![make_neural_cand("你好吗", -1.0, 0.0, true, 7)];
+        assert!(engine.apply_route_a_result(late, SessionId(sid), 60, 100));
+        let comp = &engine.sessions[0].composing;
+        assert_eq!(comp.all_candidates[0], visible);
+        assert_eq!(comp.first_decoder_candidate().unwrap().text, "你好吗");
+        assert_eq!(comp.stable_prefix.as_ref().unwrap().raw, "nihao");
+    }
+
+    #[test]
+    fn choosing_the_original_top_does_not_teach_a_rejection() {
+        let (mut engine, sid, _) = start();
+        for b in *b"ma" {
+            engine.process_key(sid, key(b, 0), 100);
+        }
+        let page = engine.commit_candidate_global(0, 1, 100, false);
+        assert_eq!(page.committed_text, "你好吗");
+        assert!(engine.user_store.negative_feedback_entries().is_empty());
+        assert!(engine.sessions[0].composing.stable_prefix.is_none());
+    }
+
+    #[test]
+    fn edits_and_session_exits_discard_the_overlay_and_reject_old_results() {
+        let exits: [fn(&mut ChimeEngine, u64); 5] = [
+            |engine, sid| {
+                engine.process_key(sid, key(0, 0x33), 100);
+            },
+            |engine, sid| {
+                engine.process_key(sid, key(0, 0x35), 100);
+            },
+            ChimeEngine::reset_session,
+            |engine, sid| {
+                engine.toggle_inline_english(sid);
+            },
+            |engine, _| {
+                let partial = engine.sessions[0]
+                    .composing
+                    .all_candidates
+                    .iter()
+                    .position(|c| c.text == "你" && c.consumed_bytes == 2)
+                    .expect("partial candidate");
+                engine.commit_candidate_global(0, partial, 100, false);
+                assert_eq!(engine.sessions[0].composing.partial_prefix, "你");
+                assert_eq!(
+                    engine.sessions[0]
+                        .composing
+                        .initial_rejected_top1
+                        .as_deref(),
+                    Some("你好吗")
+                );
+            },
+        ];
+        for exit in exits {
+            let (mut engine, sid, _) = start();
+            for b in *b"ma" {
+                engine.process_key(sid, key(b, 0), 100);
+            }
+            let generation = engine.sessions[0].composing.generation.raw();
+            assert!(engine.sessions[0].composing.stable_placeholder.is_some());
+            exit(&mut engine, sid);
+            assert!(!engine.apply_route_a_result(result(sid, generation), SessionId(sid), 60, 100));
+            let comp = &engine.sessions[0].composing;
+            assert!(comp.stable_prefix.is_none() && comp.stable_placeholder.is_none());
+        }
+    }
+}

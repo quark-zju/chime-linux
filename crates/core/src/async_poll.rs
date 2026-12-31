@@ -19,6 +19,21 @@ use crate::{
 #[cfg(feature = "neural-mlx")]
 use crate::{datetime, emoji};
 
+// A freeze can preserve a provisional display even when the two decoder tops agree.
+#[cfg(feature = "neural-mlx")]
+fn freeze_with_status(
+    displayed: &[Candidate],
+    updated: Vec<Candidate>,
+    elapsed_ms: u64,
+    freeze_ms: u64,
+) -> (Vec<Candidate>, bool) {
+    let frozen = elapsed_ms > freeze_ms && !displayed.is_empty() && !updated.is_empty();
+    (
+        apply_anti_jitter_freeze_window(displayed, updated, elapsed_ms, freeze_ms),
+        frozen,
+    )
+}
+
 impl ChimeEngine {
     /// Returns `true` when `session_id` has an in-flight asynchronous Route A or Phase-2 Tier-2
     /// decode for its current `generation_id` that macOS polling should keep awaiting
@@ -137,7 +152,7 @@ impl ChimeEngine {
             return false;
         }
         let raw_buf = sess.composing.keys.as_str().to_string();
-        let mut displayed = sess.composing.all_candidates.clone();
+        let mut displayed = sess.composing.decoder_candidates();
         emoji::strip_emoji_candidates(&mut displayed);
         datetime::strip_date_time_candidates(&mut displayed, &raw_buf);
         let mut rescored = displayed.clone();
@@ -168,9 +183,10 @@ impl ChimeEngine {
         let rest_part = rescored[lead_full_count..].to_vec();
         full_part.sort_by(|a, b| b.score.total_cmp(&a.score));
         full_part.extend(rest_part);
-
-        sess.composing.all_candidates =
-            apply_anti_jitter_freeze_window(&displayed, full_part, res.elapsed_ms, freeze_ms);
+        let (updated, frozen) =
+            freeze_with_status(&displayed, full_part, res.elapsed_ms, freeze_ms);
+        let frozen_top = sess.composing.take_frozen_top(frozen);
+        sess.composing.all_candidates = updated;
         Self::normalize_and_dedup_candidates_with(
             self.config.normalize_variants,
             &self.variant_normalizer,
@@ -193,6 +209,12 @@ impl ChimeEngine {
                 is_developer_app: is_dev,
             },
         );
+        if let Some(top) = frozen_top {
+            sess.composing.show_stable_top(top);
+        } else if !frozen {
+            sess.composing
+                .remember_stable_prefix(&raw_buf, self.config.scheme, self.config.fuzzy);
+        }
         res_sid == target_sid
     }
 
@@ -240,7 +262,7 @@ impl ChimeEngine {
         let app_bundle_id = self.sessions[pos].app_bundle_id.clone();
         let effective_left = self.effective_left_context(pos);
         let raw_clone = self.sessions[pos].composing.keys.as_str().to_string();
-        let mut displayed = self.sessions[pos].composing.all_candidates.clone();
+        let mut displayed = self.sessions[pos].composing.decoder_candidates();
         emoji::strip_emoji_candidates(&mut displayed);
         datetime::strip_date_time_candidates(&mut displayed, &raw_clone);
 
@@ -264,9 +286,9 @@ impl ChimeEngine {
         }
         let exempt_freeze = self.tuning.timing.exempt_uninteracted_freeze
             && !self.sessions[pos].composing.user_touched_candidates;
-        let final_cands = if exempt_freeze {
+        let (final_cands, frozen) = if exempt_freeze {
             self.counters.inc_freeze_exempted();
-            merged
+            (merged, false)
         } else {
             let route_a_freeze_ms = if displayed
                 .first()
@@ -276,7 +298,7 @@ impl ChimeEngine {
             } else {
                 freeze_ms.max(self.tuning.timing.route_a_freeze_floor_ms)
             };
-            apply_anti_jitter_freeze_window(&displayed, merged, ra.elapsed_ms, route_a_freeze_ms)
+            freeze_with_status(&displayed, merged, ra.elapsed_ms, route_a_freeze_ms)
         };
         let final_top1 = final_cands.first().map(|c| c.text.as_str());
         let top1_was_frozen = merged_top1.as_deref().is_some()
@@ -292,9 +314,19 @@ impl ChimeEngine {
         } else {
             self.counters.inc_route_a_delivered();
         }
+        let frozen_top = self.sessions[pos].composing.take_frozen_top(frozen);
         self.sessions[pos].composing.all_candidates = final_cands;
         self.normalize_and_dedup_candidates(pos);
         self.apply_emoji_suggestions(pos);
+        if let Some(top) = frozen_top {
+            self.sessions[pos].composing.show_stable_top(top);
+        } else if !ra.is_tier2 && !frozen {
+            self.sessions[pos].composing.remember_stable_prefix(
+                &raw_clone,
+                self.config.scheme,
+                self.config.fuzzy,
+            );
+        }
         ra_sid == target_sid
     }
 
