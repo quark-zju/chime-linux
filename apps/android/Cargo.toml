@@ -1,0 +1,22 @@
+[package]
+name = "chime-android"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+chime-core = { path = "../../crates/core", default-features = false, features = ["neural-cpu"] }
+chime-neural = { path = "../../crates/neural", default-features = false }
+chime-cpu = { path = "../../crates/cpu", features = ["sdot-residual"] }
+chime-lexicon.workspace = true
+chime-phonetics.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml.workspace = true

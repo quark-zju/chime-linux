@@ -1,0 +1,12 @@
+本地拼音模型
+
+APK 随附 Chime v0.30.0 的 BI-12L（Q4）量化权重、配置、词表和拼音映射，用于设备端候选排序。上游发布包为 chime-base-model-v0.30.0.zip，Android 使用其中的四个资源文件。
+https://github.com/tyrchen/chime/releases/tag/v0.30.0
+
+Chime v0.30.0 采用 MIT OR Apache-2.0 双重许可；MIT 和 Apache-2.0 正文分别见 mit-chime.txt 和 apache-2.0.txt。
+https://github.com/tyrchen/chime/blob/v0.30.0/LICENSE-MIT
+https://github.com/tyrchen/chime/blob/v0.30.0/LICENSE-APACHE
+
+上游 NOTICE 列出 Alibaba Cloud Qwen Team 的 Qwen3-0.6B-Base 权重和词表。Chime 的模型配置另列 Qwen3-14B-Base 为蒸馏教师。Qwen 发布的这两个基础模型标注 Apache License 2.0。Apache-2.0 正文随 APK 提供。
+https://huggingface.co/Qwen/Qwen3-0.6B-Base
+https://huggingface.co/Qwen/Qwen3-14B-Base
