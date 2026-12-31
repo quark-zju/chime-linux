@@ -1,3 +1,20 @@
+# Chime Linux
+
+Chime 是一款现代输入法，利用大模型提供优良整句输入体验。
+
+上游依赖 macOS 平台 Metal 硬件加速。
+
+这里提供 [Linux](linux/README.md)，[Android](android/README.md) CPU 移植版。
+
+与上游区别：
+- 显式候选选择（数字、点按），不等待异步神经结果。隐式确认（空格、标点），仍等待异步神经结果。
+- 双拼贪心切分，不把合法单字双拼拆成两个声母简拼。
+- 中英切换时（如，按 Shift），默认提交中文。
+- 尝试固定神经候选前缀，减少非神经候选跳变。
+
+<details>
+<summary>展开上游 Chime README（macOS）</summary>
+
 # Chime 拼音
 
 <p>
@@ -351,3 +368,5 @@ make paper-arxiv
 ## 开源许可（License）
 
 本项目采用 `MIT + NO CLAUDE`（`MITNC-1.0`）许可（见 [LICENSE](LICENSE)）。第三方开源词库署名详见 [NOTICE](NOTICE)。
+
+</details>
