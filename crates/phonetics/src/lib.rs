@@ -13,7 +13,8 @@ use smallvec::SmallVec;
 pub use crate::{
     shuangpin::{
         ShuangpinScheme, expand_shuangpin_initial, expand_shuangpin_pair,
-        expand_shuangpin_pair_with_fuzzy, shuangpin_initial_mask_with_fuzzy,
+        expand_shuangpin_pair_with_fuzzy, shuangpin_greedy_initial_mask,
+        shuangpin_greedy_initial_mask_with_fuzzy, shuangpin_initial_mask_with_fuzzy,
     },
     syllables::{
         SyllableId, canonical_syllable, char_tone_mask, char_tone_mask_for_syllable,
@@ -551,7 +552,7 @@ pub fn format_segmented_preedit(raw: &str, scheme: ShuangpinScheme) -> String {
     }
     let lower = raw.to_ascii_lowercase();
     if scheme != ShuangpinScheme::Full {
-        let possible_initials = shuangpin::shuangpin_initial_mask(scheme, lower.as_bytes());
+        let possible_initials = shuangpin::shuangpin_greedy_initial_mask(scheme, lower.as_bytes());
         if raw.contains('\'') || possible_initials[..raw.len() - 1].contains(&true) {
             // Boundaries depend on the selected candidate; don't show misleading fixed pairs.
             return raw.to_owned();

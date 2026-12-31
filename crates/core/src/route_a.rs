@@ -9,7 +9,7 @@ use chime_decoder::{Candidate, MatchKind};
 #[cfg(feature = "neural-mlx")]
 use chime_neural::{AsyncRerankHandle, RerankJob};
 use chime_neural::{RouteADecodeRequest, ScoringMode};
-use chime_phonetics::{ShuangpinScheme, shuangpin::shuangpin_initial_mask};
+use chime_phonetics::{ShuangpinScheme, shuangpin::shuangpin_greedy_initial_mask};
 
 use crate::{ChimeEngine, has_incomplete_syllable_tail};
 #[cfg(feature = "neural-mlx")]
@@ -402,7 +402,8 @@ impl ChimeEngine {
         let mut min_neural_score = f32::INFINITY;
         // An omitted final (including inside the sentence) is not a spelling correction.
         let abbreviated = self.config.scheme != ShuangpinScheme::Full
-            && shuangpin_initial_mask(self.config.scheme, lower_raw.as_bytes()).contains(&true);
+            && shuangpin_greedy_initial_mask(self.config.scheme, lower_raw.as_bytes())
+                .contains(&true);
         let merge_cfg = self.tuning.merge;
         let fusion_cfg = self.tuning.fusion;
         let has_left_ctx = !effective_left.trim().is_empty();

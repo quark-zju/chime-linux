@@ -416,7 +416,7 @@ impl TokenPinyinIndex {
         let cap = n.min(18);
         let mut syl_edges: Vec<Vec<(usize, SyllableId, f32, bool)>> = vec![Vec::new(); cap];
         let initial_mask = (scheme != ShuangpinScheme::Full)
-            .then(|| chime_phonetics::shuangpin::shuangpin_initial_mask(scheme, bytes));
+            .then(|| chime_phonetics::shuangpin::shuangpin_greedy_initial_mask(scheme, bytes));
         for start in 0..cap {
             if bytes[start] == b'\'' {
                 continue;
@@ -708,7 +708,7 @@ impl TokenPinyinIndex {
         //    is_exact, is_typo)`
         let mut syl_edges: Vec<Vec<SylEdge>> = vec![Vec::new(); n];
         let initial_mask = (scheme != ShuangpinScheme::Full)
-            .then(|| chime_phonetics::shuangpin::shuangpin_initial_mask(scheme, bytes));
+            .then(|| chime_phonetics::shuangpin::shuangpin_greedy_initial_mask(scheme, bytes));
         for start in 0..n {
             if bytes[start] == b'\'' {
                 continue;

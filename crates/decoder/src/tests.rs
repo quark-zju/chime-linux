@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn shuangpin_mixes_multiple_omitted_finals_with_complete_pairs() {
+fn shuangpin_pairs_greedily_without_mixed_omitted_finals() {
     let mut lex = Lexicon::default();
     for (text, pinyin) in [
         ("第一", "di yi"),
@@ -24,17 +24,21 @@ fn shuangpin_mixes_multiple_omitted_finals_with_complete_pairs() {
             scheme,
             ..Default::default()
         };
-        for (keys, kind) in [
-            ("dyigeuiufmdsxne", MatchKind::Abbreviation),
-            ("dyigeuiufmedsxne", MatchKind::Abbreviation),
-            ("d'yigeuiufmdsxne", MatchKind::Abbreviation),
-            ("diyigeuiufmedsxine", MatchKind::Exact),
-        ] {
+        let complete = "diyigeuiufmedsxine";
+        let cands = dec.decode(complete, &lex, &store, &ctx);
+        assert_eq!(
+            (&*cands[0].text, cands[0].kind, cands[0].consumed_bytes),
+            ("第一个是什么东西呢", MatchKind::Exact, complete.len()),
+            "{scheme:?}: {complete}"
+        );
+        // Greedy pairing must not backtrack into mixed single-key jianpin for complete pairs.
+        for keys in ["dyigeuiufmdsxne", "dyigeuiufmedsxne", "d'yigeuiufmdsxne"] {
             let cands = dec.decode(keys, &lex, &store, &ctx);
-            assert_eq!(
-                (&*cands[0].text, cands[0].kind, cands[0].consumed_bytes),
-                ("第一个是什么东西呢", kind, keys.len()),
-                "{scheme:?}: {keys}"
+            assert!(
+                !cands
+                    .iter()
+                    .any(|c| c.text == "第一个是什么东西呢" && c.consumed_bytes == keys.len()),
+                "{scheme:?}: {keys} unexpectedly decoded via mixed jianpin: {cands:?}"
             );
         }
     }

@@ -129,6 +129,9 @@ pub fn expand_shuangpin_pair_with_fuzzy(
 /// Positions where a one-key syllable participates in a parse with the fewest omitted finals.
 /// Keep *all* tied segmentations for language-model scoring. A valid sequence of complete
 /// pairs therefore never sprouts abbreviation candidates. Apostrophes are hard boundaries.
+///
+/// Runtime decoding uses [`shuangpin_greedy_initial_mask_with_fuzzy`] instead, which never
+/// splits a complete pair into two single-key abbreviations.
 #[must_use]
 pub fn shuangpin_initial_mask(scheme: ShuangpinScheme, keys: &[u8]) -> Vec<bool> {
     shuangpin_initial_mask_with_fuzzy(scheme, keys, &FuzzyConfig::default())
@@ -196,6 +199,52 @@ pub fn shuangpin_initial_mask_with_fuzzy(
         }
     }
     singles
+}
+
+/// Greedy Shuangpin segmentation mask: walk each apostrophe-delimited segment left to right,
+/// always consuming a valid two-key pair, and allow a single-key omitted final only for a
+/// trailing lone key. A pair is never split into two abbreviation keys, even when another
+/// minimum-omission segmentation would exist.
+#[must_use]
+pub fn shuangpin_greedy_initial_mask_with_fuzzy(
+    scheme: ShuangpinScheme,
+    keys: &[u8],
+    fuzzy: &FuzzyConfig,
+) -> Vec<bool> {
+    let n = keys.len();
+    let mut singles = vec![false; n];
+    if scheme == ShuangpinScheme::Full || n == 0 {
+        return singles;
+    }
+    let mut seg_start = 0usize;
+    while seg_start < n {
+        let seg_end = keys[seg_start..]
+            .iter()
+            .position(|&b| b == b'\'')
+            .map_or(n, |pos| seg_start + pos);
+        let mut i = seg_start;
+        while i < seg_end {
+            if i + 2 <= seg_end
+                && !expand_shuangpin_pair_with_fuzzy(scheme, keys[i], keys[i + 1], fuzzy).is_empty()
+            {
+                i += 2;
+            } else if i + 1 == seg_end && !expand_shuangpin_initial(scheme, keys[i]).is_empty() {
+                singles[i] = true;
+                i += 1;
+            } else {
+                // No backtracking into jianpin: leave the rest of this segment unresolved.
+                break;
+            }
+        }
+        seg_start = seg_end + 1;
+    }
+    singles
+}
+
+/// Greedy variant using the exact (non-fuzzy) Shuangpin pair layout.
+#[must_use]
+pub fn shuangpin_greedy_initial_mask(scheme: ShuangpinScheme, keys: &[u8]) -> Vec<bool> {
+    shuangpin_greedy_initial_mask_with_fuzzy(scheme, keys, &FuzzyConfig::default())
 }
 
 /// Prefer a still-unfinished trailing pair to reinterpreting an earlier complete pair.
@@ -492,5 +541,36 @@ mod tests {
         assert_eq!(mask_on, vec![false, false]);
         let mask_off = shuangpin_initial_mask_with_fuzzy(ShuangpinScheme::Xiaohe, b"db", &off);
         assert_eq!(mask_off, vec![true, true]);
+    }
+
+    #[test]
+    fn greedy_mask_keeps_complete_pairs_and_only_expands_a_trailing_key() {
+        let off = FuzzyConfig::default();
+        // Xiaohe `nih`: `ni` is a complete pair; only the trailing `h` may be an omitted final.
+        assert_eq!(
+            shuangpin_greedy_initial_mask_with_fuzzy(ShuangpinScheme::Xiaohe, b"nih", &off),
+            vec![false, false, true]
+        );
+        // Completing the final removes even the trailing shortcut.
+        assert_eq!(
+            shuangpin_greedy_initial_mask_with_fuzzy(ShuangpinScheme::Xiaohe, b"nihc", &off),
+            vec![false, false, false, false]
+        );
+        // Microsoft `iif`: keep `ii` as one syllable and only expand the trailing `f`.
+        assert_eq!(
+            shuangpin_greedy_initial_mask_with_fuzzy(ShuangpinScheme::Microsoft, b"iif", &off),
+            vec![false, false, true]
+        );
+        // A lone key still expands as an omitted final.
+        assert_eq!(
+            shuangpin_greedy_initial_mask_with_fuzzy(ShuangpinScheme::Xiaohe, b"d", &off),
+            vec![true]
+        );
+        // Greedy pairing does not fall back to jianpin when the trailing key cannot start a
+        // syllable (`a` is not a standalone zero-initial key under Microsoft Shuangpin).
+        assert_eq!(
+            shuangpin_greedy_initial_mask_with_fuzzy(ShuangpinScheme::Microsoft, b"iia", &off),
+            vec![false, false, false]
+        );
     }
 }

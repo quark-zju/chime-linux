@@ -7,7 +7,7 @@ use chime_lexicon::{HabitMemoryPort, Lexicon, WordEntry};
 use chime_phonetics::{
     CodeSwitchSignal, ShuangpinScheme, SyllableId, classify_code_switch, expand_shuangpin_initial,
     expand_shuangpin_pair, expand_shuangpin_pair_with_fuzzy, generate_touch_typo_variants,
-    generate_typo_variants, lookup_syllable, shuangpin_initial_mask_with_fuzzy,
+    generate_typo_variants, lookup_syllable, shuangpin_greedy_initial_mask_with_fuzzy,
 };
 use smallvec::SmallVec;
 
@@ -381,7 +381,7 @@ impl LatticeDecoder {
             ctx.touch_hints.len() == n && ctx.touch_hints.iter().any(|h| !h.neighbors.is_empty());
 
         let initial_mask = (ctx.scheme != ShuangpinScheme::Full)
-            .then(|| shuangpin_initial_mask_with_fuzzy(ctx.scheme, bytes, &ctx.fuzzy));
+            .then(|| shuangpin_greedy_initial_mask_with_fuzzy(ctx.scheme, bytes, &ctx.fuzzy));
         for i in start_from..n {
             if bytes[i] == b'\'' {
                 continue;
