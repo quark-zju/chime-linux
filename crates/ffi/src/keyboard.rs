@@ -534,3 +534,79 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
     // SAFETY: Caller contract.
     unsafe { with_engine_ref(engine, 0, |eng| eng.valid_next_pinyin_keys(session_id)) }
 }
+
+/// Returns an owned CPU request for the current composition, or null if ineligible.
+///
+/// # Safety
+/// The engine must be live. Free non-null output using `chime_string_free`.
+#[cfg(feature = "neural-cpu")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_cpu_request(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+) -> *mut c_char {
+    // SAFETY: The caller supplies a live engine as required above.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            eng.cpu_request(session_id, current_epoch_secs())
+                .as_ref()
+                .map_or(std::ptr::null_mut(), encode_json)
+        })
+    }
+}
+
+/// # Safety
+/// The engine must be live.
+#[cfg(feature = "neural-cpu")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_cpu_implicit_key(engine: *mut ChimeEngineHandle, ch: u8) -> bool {
+    // SAFETY: Caller provides a live engine.
+    unsafe { with_engine_mut(engine, false, |eng| eng.cpu_implicit_key(ch)) }
+}
+
+/// # Safety
+/// The engine must be live. Free non-null output using chime_string_free.
+#[cfg(feature = "neural-cpu")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_cpu_select_previous(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    index: usize,
+) -> *mut c_char {
+    // SAFETY: Caller provides a live engine.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            eng.select_previous_page(session_id, index, current_epoch_secs())
+                .as_ref()
+                .map_or(std::ptr::null_mut(), encode_json)
+        })
+    }
+}
+
+/// Returns a refreshed snapshot, or null for stale, malformed or ineligible results.
+///
+/// # Safety
+/// The engine must be live and `reply_json` null or a valid NUL-terminated string.
+/// Free non-null output using `chime_string_free`.
+#[cfg(feature = "neural-cpu")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_cpu_apply(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    reply_json: *const c_char,
+) -> *mut c_char {
+    if reply_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: The caller guarantees both pointers for the duration of this call.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let Ok(reply) = serde_json::from_slice(CStr::from_ptr(reply_json).to_bytes()) else {
+                return std::ptr::null_mut();
+            };
+            eng.cpu_apply(session_id, reply, current_epoch_secs())
+                .as_ref()
+                .map_or(std::ptr::null_mut(), encode_json)
+        })
+    }
+}

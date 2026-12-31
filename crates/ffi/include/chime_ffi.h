@@ -74,6 +74,12 @@ char *chime_demote_candidate_global(ChimeEngineHandle *engine, uint64_t session_
 char *chime_edit_preedit_raw(ChimeEngineHandle *engine, uint64_t session_id, const char *raw_utf8);
 char *chime_poll_async_rerank(ChimeEngineHandle *engine, uint64_t session_id);
 
+/* Available with neural-cpu. Both return owned JSON or NULL. Use chime_string_free. */
+char *chime_cpu_request(ChimeEngineHandle *engine, uint64_t session_id);
+bool chime_cpu_implicit_key(ChimeEngineHandle *engine, uint8_t ch);
+char *chime_cpu_select_previous(ChimeEngineHandle *engine, uint64_t session_id, size_t index);
+char *chime_cpu_apply(ChimeEngineHandle *engine, uint64_t session_id, const char *reply_json);
+
 typedef bool (*ChimeExternalBatchScorerFn)(
     void *ctx,
     const char *left_context,
