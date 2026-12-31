@@ -173,6 +173,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "chime-cpu"
+version = "0.46.0"
+dependencies = [
+ "anyhow",
+ "chime-core",
+ "chime-neural",
+ "chime-phonetics",
+ "half",
+ "hashlink",
+ "safetensors",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "chime-decoder"
 version = "0.46.0"
 dependencies = [
