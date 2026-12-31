@@ -1320,6 +1320,16 @@ mod external {
             {
                 return None;
             }
+            let size = self.effective_page_size(pos);
+            let start = comp.selected_global_idx / size * size;
+            let page = comp
+                .all_candidates
+                .iter()
+                .skip(start)
+                .take(size)
+                .cloned()
+                .collect();
+            let previous = (comp.generation, start, page);
             let result = RouteAResult {
                 session_id,
                 generation_id: reply.generation_id,
@@ -1328,7 +1338,10 @@ mod external {
                 is_tier2: false,
             };
             self.apply_route_a_result(result, sid, self.config.anti_jitter_ms, now)
-                .then(|| self.build_snapshot(pos, true, String::new()))
+                .then(|| {
+                    self.sessions[pos].composing.async_rerank.previous_page = Some(previous);
+                    self.build_snapshot(pos, true, String::new())
+                })
         }
     }
 }

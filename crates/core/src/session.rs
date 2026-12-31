@@ -39,6 +39,8 @@ pub(crate) struct AsyncRerankState {
     pub(crate) ema_key_gap_ms: f32,
     pub(crate) last_route_a_checkpoint_len: usize,
     pub(crate) pending_route_a_gen: Option<GenerationId>,
+    #[cfg(feature = "neural-cpu")]
+    pub(crate) previous_page: Option<(GenerationId, usize, Vec<Candidate>)>,
     pub(crate) pending_tier2_gen: Option<GenerationId>,
 }
 
@@ -49,6 +51,10 @@ impl AsyncRerankState {
         self.ema_key_gap_ms = 0.0;
         self.last_route_a_checkpoint_len = 0;
         self.pending_route_a_gen = None;
+        #[cfg(feature = "neural-cpu")]
+        {
+            self.previous_page = None;
+        }
         self.pending_tier2_gen = None;
     }
 }

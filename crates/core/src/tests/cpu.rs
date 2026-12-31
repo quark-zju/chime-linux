@@ -47,3 +47,40 @@ fn cpu_reply_requires_current_untouched_generation() -> Result<(), Box<dyn std::
     assert!(engine.cpu_apply(sid, parse(&reply)?, now).is_none());
     Ok(())
 }
+
+#[test]
+fn cpu_click_uses_visible_page_once() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("test.editor");
+    let now = 1_720_000_000;
+    let mut visible = String::new();
+    for b in b"nihao" {
+        visible = engine.process_key(sid, key(*b, 0), now).candidates[0]
+            .text
+            .clone();
+    }
+    let req = serde_json::to_value(engine.cpu_request(sid, now).ok_or("no request")?)?;
+    let reply = serde_json::from_value(serde_json::json!({
+        "session_id":sid,"generation_id":req["generation_id"],"keys":"nihao",
+        "elapsed_ms":1,"candidates":[{"text":"拟好","score":-1.0,"lm":-1.0,"channel":0.0,"is_exact":true,"consumed_bytes":5}]
+    }))?;
+    assert_ne!(
+        visible,
+        engine
+            .cpu_apply(sid, reply, now)
+            .ok_or("no refresh")?
+            .candidates[0]
+            .text
+    );
+    assert_eq!(
+        engine
+            .select_previous_page(sid, 0, now)
+            .ok_or("lost click")?
+            .committed_text,
+        visible
+    );
+    assert!(engine.select_previous_page(sid, 0, now).is_none());
+    assert!(engine.cpu_implicit_key(b','));
+    assert!(!engine.cpu_implicit_key(b'1'));
+    Ok(())
+}
