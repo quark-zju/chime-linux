@@ -7,6 +7,8 @@
 #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
 use std::time::Instant;
 
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+use chime_decoder::MatchKind;
 use chime_decoder::{Candidate, IncrementalDecodeCache};
 use chime_phonetics::TouchKeyHint;
 
@@ -59,6 +61,22 @@ impl AsyncRerankState {
     }
 }
 
+/// Aligned prefix of the displayed neural-approved top candidate and the raw keys it covers.
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+#[derive(Debug, Clone)]
+pub(crate) struct StablePrefix {
+    pub(crate) raw: String,
+    pub(crate) candidate: Candidate,
+}
+
+/// Reversible change to the display order, never a new source of decoder evidence.
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StableOverlay {
+    Inserted,
+    Promoted(usize),
+}
+
 /// Active Pinyin composition state (keys, partial prefix, ranked candidates, and async markers).
 #[derive(Debug, Clone)]
 pub(crate) struct ComposingState {
@@ -83,6 +101,12 @@ pub(crate) struct ComposingState {
     pub(crate) decode_cache: IncrementalDecodeCache,
     pub(crate) generation: GenerationId,
     #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+    pub(crate) stable_prefix: Option<StablePrefix>,
+    /// Provisional display-only top candidate synthesized from `stable_prefix` plus Stage-1
+    /// candidates for newly appended keys.
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+    pub(crate) stable_placeholder: Option<StableOverlay>,
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
     pub(crate) async_rerank: AsyncRerankState,
 }
 
@@ -102,12 +126,25 @@ impl Default for ComposingState {
             decode_cache: IncrementalDecodeCache::default(),
             generation: GenerationId::default(),
             #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+            stable_prefix: None,
+            #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+            stable_placeholder: None,
+            #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
             async_rerank: AsyncRerankState::default(),
         }
     }
 }
 
 impl ComposingState {
+    /// Both kinds of overlay move the original first candidate to index 1.
+    pub(crate) fn first_decoder_candidate(&self) -> Option<&Candidate> {
+        #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+        if self.stable_placeholder.is_some() {
+            return self.all_candidates.get(1);
+        }
+        self.all_candidates.first()
+    }
+
     /// Returns `true` when either unconsumed raw keys or a committed partial prefix exist.
     #[must_use]
     pub(crate) fn is_active(&self) -> bool {
@@ -128,6 +165,8 @@ impl ComposingState {
     /// unconditionally invalidates any captured `initial_rejected_top1`.
     pub(crate) fn backspace(&mut self) {
         self.initial_rejected_top1 = None;
+        #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+        self.clear_stable_display();
         if self.keys.is_empty() {
             self.partial_prefix.pop();
         } else {
@@ -140,6 +179,8 @@ impl ComposingState {
     /// from the remaining buffer and marking user interaction.
     pub(crate) fn accept_partial(&mut self, consume: usize, text: &str) {
         self.user_touched_candidates = true;
+        #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+        self.clear_stable_display();
         self.partial_prefix.push_str(text);
         self.keys.drain_prefix(consume);
         self.keys.strip_leading_apostrophes();
@@ -160,6 +201,8 @@ impl ComposingState {
         self.typo_rollback_prev_idx = None;
         self.decode_cache.clear();
         #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+        self.clear_stable_display();
+        #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
         self.async_rerank.clear();
     }
 
@@ -172,6 +215,91 @@ impl ComposingState {
             self.keys.clear();
             self.keys.shrink_to_fit();
         }
+    }
+}
+
+#[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+impl ComposingState {
+    pub(crate) fn show_stable_top(&mut self, candidate: Candidate) {
+        let page = &mut self.all_candidates;
+        self.stable_placeholder = match page
+            .iter()
+            .position(|c| c.text == candidate.text && c.consumed_bytes == candidate.consumed_bytes)
+        {
+            Some(0) => None,
+            Some(index) => {
+                page[..=index].rotate_right(1);
+                Some(StableOverlay::Promoted(index))
+            }
+            None => {
+                page.insert(0, candidate);
+                Some(StableOverlay::Inserted)
+            }
+        };
+    }
+
+    /// Restore the original Stage 1 order for neural scoring and fusion.
+    pub(crate) fn decoder_candidates(&self) -> Vec<Candidate> {
+        match self.stable_placeholder {
+            Some(StableOverlay::Inserted) => self.all_candidates.iter().skip(1).cloned().collect(),
+            Some(StableOverlay::Promoted(index)) => {
+                let mut original = self.all_candidates.clone();
+                if let Some(prefix) = original.get_mut(..=index) {
+                    prefix.rotate_left(1);
+                }
+                original
+            }
+            None => self.all_candidates.clone(),
+        }
+    }
+
+    /// Record the currently displayed top candidate as the next keystroke's stable prefix.
+    pub(crate) fn remember_stable_prefix(
+        &mut self,
+        raw: &str,
+        scheme: chime_phonetics::ShuangpinScheme,
+        fuzzy: chime_phonetics::FuzzyConfig,
+    ) {
+        self.stable_placeholder = None;
+        if raw.is_empty()
+            || self.keys.as_str() != raw
+            || self.user_touched_candidates
+            || self.grid_expanded
+            || self.selected_global_idx != 0
+            || !self.partial_prefix.is_empty()
+        {
+            return;
+        }
+        let Some(top) = self.all_candidates.first().filter(|candidate| {
+            candidate.consumed_bytes == raw.len()
+                && !matches!(candidate.kind, MatchKind::Completion | MatchKind::Emoji)
+        }) else {
+            return;
+        };
+        self.stable_prefix = None;
+        let Some((raw_end, text_end)) =
+            chime_lexicon::polyphone::complete_hanzi_prefix(raw, &top.text, scheme, fuzzy)
+        else {
+            return;
+        };
+        let text = &top.text[..text_end];
+        // A lone provisional character would freeze an early homophone guess.
+        if text.chars().count() < 2 || !text.ends_with(crate::is_cjk_hanzi) {
+            return;
+        }
+        self.stable_prefix = Some(StablePrefix {
+            raw: raw[..raw_end].to_string(),
+            candidate: Candidate {
+                text: text.to_string(),
+                consumed_bytes: raw_end,
+                ..*top
+            },
+        });
+    }
+
+    pub(crate) fn clear_stable_display(&mut self) {
+        self.stable_prefix = None;
+        self.stable_placeholder = None;
     }
 }
 
@@ -307,6 +435,65 @@ impl InputSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+    #[test]
+    fn stable_display_preserves_decoder_order_and_does_not_duplicate_candidates() {
+        let candidate = |text: &str| Candidate {
+            text: text.into(),
+            score: -1.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 7,
+        };
+        let original = vec![
+            candidate("我们吃饭"),
+            candidate("我们吃粉"),
+            candidate("我们吃法"),
+        ];
+        for top in ["我们吃饭", "我们吃法", "我们吃饭了"] {
+            let mut comp = ComposingState {
+                all_candidates: original.clone(),
+                ..Default::default()
+            };
+            comp.show_stable_top(candidate(top));
+            assert_eq!(comp.all_candidates[0].text, top);
+            assert_eq!(
+                comp.all_candidates.iter().filter(|c| c.text == top).count(),
+                1
+            );
+            assert_eq!(comp.first_decoder_candidate(), original.first());
+            assert_eq!(comp.decoder_candidates(), original);
+        }
+    }
+
+    #[cfg(any(feature = "neural-mlx", feature = "neural-cpu"))]
+    #[test]
+    fn stable_prefix_cuts_the_surface_and_raw_keys_at_the_same_boundary() {
+        use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
+
+        for (scheme, raw, complete) in [
+            (ShuangpinScheme::Full, "nihaoshijieg", "nihaoshi"),
+            (ShuangpinScheme::Xiaohe, "nihcuijpg", "nihcui"),
+        ] {
+            let mut comp = ComposingState::default();
+            for byte in raw.bytes() {
+                comp.push_key(byte, TouchKeyHint::default());
+            }
+            comp.all_candidates.push(Candidate {
+                text: "拟好世界国".into(),
+                score: -1.0,
+                kind: MatchKind::Exact,
+                consumed_bytes: raw.len(),
+            });
+
+            comp.remember_stable_prefix(raw, scheme, FuzzyConfig::default());
+
+            let stable = comp.stable_prefix.as_ref().expect("complete prefix");
+            assert_eq!(stable.raw, complete);
+            assert_eq!(stable.candidate.text, "拟好世");
+            assert_eq!(stable.candidate.consumed_bytes, complete.len());
+        }
+    }
 
     #[test]
     fn composing_state_edit_and_clear_close_all_lifecycle_edges() {
